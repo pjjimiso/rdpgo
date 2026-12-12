@@ -21,10 +21,7 @@ const (
 	Failed
 )
 
-var (
-	ErrAlreadyConnected  = errors.New("already connected")
-	ErrTunnelUnsupported = errors.New("Tunnels not supported yet") // until #5
-)
+var ErrAlreadyConnected = errors.New("already connected")
 
 // Event is something the Manager reports. Read from Manager.Events.
 type Event interface{ isEvent() }
@@ -70,9 +67,6 @@ func (m *Manager) State(alias string) State {
 // Connect opens a Connection to t. It returns at once; progress
 // arrives on Events. A returned error means nothing changed.
 func (m *Manager) Connect(t hosts.Target) error {
-	if t.JumpHost != "" {
-		return ErrTunnelUnsupported
-	}
 	if err := m.client.Available(); err != nil {
 		return err
 	}
@@ -81,25 +75,53 @@ func (m *Manager) Connect(t hosts.Target) error {
 	if s := m.states[t.Alias]; s == Tunneling || s == Connected {
 		return ErrAlreadyConnected
 	}
-	m.setLocked(t.Alias, Connected, nil)
+	first := Connected
+	if t.JumpHost != "" {
+		first = Tunneling
+	}
+	m.setLocked(t.Alias, first, nil)
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		err := m.client.Run(m.ctx, t, t.Address, t.Port)
-		if err != nil && m.ctx.Err() == nil {
-			m.set(t.Alias, Failed, err)
-			return
-		}
-		m.set(t.Alias, Idle, nil)
+		m.run(m.ctx, t)
 	}()
 	return nil
 }
 
-// CloseAll stops every Connection and waits for it to exit.
-// Minimal for #10; #8 owns quit/disconnect.
+// CloseAll stops every Connection (mstsc and any Tunnel) and waits
+// for it to exit. Minimal for #10; #8 owns quit/disconnect.
 func (m *Manager) CloseAll() {
 	m.cancel()
 	m.wg.Wait()
+}
+
+// run drives one Connection to its end state. A cancel from
+// CloseAll ends it as Idle, not Failed.
+func (m *Manager) run(ctx context.Context, t hosts.Target) {
+	if err := m.open(ctx, t); err != nil && ctx.Err() == nil {
+		m.set(t.Alias, Failed, err)
+		return
+	}
+	m.set(t.Alias, Idle, nil)
+}
+
+// open runs the client, through a Tunnel if t has a Jump host.
+// The Tunnel is stopped and waited for before it returns.
+func (m *Manager) open(ctx context.Context, t hosts.Target) error {
+	addr, port := t.Address, t.Port
+	if t.JumpHost != "" {
+		tun, err := openTunnel(ctx, t)
+		if err != nil {
+			return err
+		}
+		defer tun.close()
+		if err := tun.ready(ctx); err != nil {
+			return err
+		}
+		addr, port = loopback, tun.port
+		m.set(t.Alias, Connected, nil)
+	}
+	return m.client.Run(ctx, t, addr, port)
 }
 
 // set records a state and emits it. Push is under mu so events
