@@ -174,7 +174,9 @@ func fakeSSHBody(t *testing.T, body string) (dir string) {
 DIR="` + dir + `" SOCAT="` + socat + `"
 printf '%s\n' "$@" > "$DIR/args"
 echo $$ > "$DIR/pid"
+echo $$ >> "$DIR/pids"
 while [ $# -gt 0 ]; do [ "$1" = -L ] && L=$2; shift; done
+echo "$L" >> "$DIR/forwards"
 IFS=: read -r _ port _ <<< "$L"
 ` + body + "\n"
 	bin := t.TempDir()

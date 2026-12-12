@@ -64,9 +64,10 @@ type Manager struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup // running Connections
 
-	mu     sync.Mutex // guards states; orders log lines with events
-	states map[string]State
-	logs   *logs.Store
+	mu      sync.Mutex // guards states, cancels; orders log lines with events
+	states  map[string]State
+	cancels map[string]*handle // per running Connection
+	logs    *logs.Store
 }
 
 // Option configures a Manager.
@@ -83,6 +84,7 @@ func New(c client.Client, opts ...Option) *Manager {
 		client:       c,
 		events:       newQueue(),
 		states:       map[string]State{},
+		cancels:      map[string]*handle{},
 		logs:         logs.New("", logs.DefaultMax),
 		ctx:          ctx,
 		cancel:       cancel,
@@ -123,36 +125,83 @@ func (m *Manager) Connect(t hosts.Target) error {
 	} else {
 		m.logLocked(t.Alias, logs.Rdpgo, fmt.Sprintf("connecting to %s:%d", t.Address, t.Port))
 	}
+	ctx, cancel := context.WithCancel(m.ctx)
+	h := &handle{cancel}
+	m.cancels[t.Alias] = h
 	m.setLocked(t.Alias, first, nil)
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		m.run(m.ctx, t)
+		m.run(ctx, t, h)
 	}()
 	return nil
 }
 
-// CloseAll stops every Connection (mstsc and any Tunnel) and waits
-// for it to exit. Minimal for #10; #8 owns quit/disconnect.
+// Disconnect stops the Target's Connection (client and Tunnel).
+// It returns at once; Idle arrives on Events. No-op if not open.
+func (m *Manager) Disconnect(alias string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	h := m.cancels[alias]
+	if h == nil || !m.isOpen(alias) {
+		return
+	}
+	m.logLocked(alias, logs.Rdpgo, "disconnecting")
+	h.cancel()
+}
+
+// isOpen: Tunneling or Connected. Caller holds mu.
+func (m *Manager) isOpen(alias string) bool {
+	s := m.states[alias]
+	return s == Tunneling || s == Connected
+}
+
+// Active counts open (Tunneling or Connected) Connections.
+func (m *Manager) Active() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for alias := range m.cancels {
+		if m.isOpen(alias) {
+			n++
+		}
+	}
+	return n
+}
+
+// handle lets run tell its own cancels entry from a newer one.
+type handle struct{ cancel context.CancelFunc }
+
+// CloseAll stops every Connection and waits for its processes to
+// exit. The Manager is unusable afterwards.
 func (m *Manager) CloseAll() {
 	m.cancel()
 	m.wg.Wait()
 }
 
-// run drives one Connection to its end state. A cancel from
-// CloseAll ends it as Idle, not Failed.
-func (m *Manager) run(ctx context.Context, t hosts.Target) {
+// run drives one Connection to its end state. A cancel
+// (Disconnect, CloseAll) ends it as Idle, not Failed.
+func (m *Manager) run(ctx context.Context, t hosts.Target, h *handle) {
 	err := m.open(ctx, t)
+	canceled := ctx.Err() != nil
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	h.cancel()
+	if m.cancels[t.Alias] == h { // a reconnect after Failed may own it
+		delete(m.cancels, t.Alias)
+	}
 	switch {
 	case err == errReported:
 		return
-	case err != nil && ctx.Err() == nil:
-		m.set(t.Alias, Failed, err)
+	case err != nil && !canceled:
+		m.setLocked(t.Alias, Failed, err)
 		return
+	case canceled:
+		m.logLocked(t.Alias, logs.Rdpgo, "disconnected")
 	case err == nil:
-		m.log(t.Alias, logs.Rdpgo, "client exited with exit code 0")
+		m.logLocked(t.Alias, logs.Rdpgo, "client exited with exit code 0")
 	}
-	m.set(t.Alias, Idle, nil)
+	m.setLocked(t.Alias, Idle, nil)
 }
 
 // errReported: open already set the end state.

@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"log"
+	"os/signal"
+	"syscall"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -28,10 +31,14 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// tea handles SIGINT/SIGTERM; SIGHUP (terminal closed) must also
+	// reach CloseAll.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGHUP)
+	defer stop()
 	mgr := conn.New(client.Mstsc{}, conn.WithLogs(logs.New(logDir, logs.DefaultMax)))
-	_, err = tea.NewProgram(tui.New(path, targets, missing, mgr)).Run()
-	mgr.CloseAll() // incl. Connections whose Target a reload removed
-	if err != nil {
+	_, err = tea.NewProgram(tui.New(path, targets, missing, mgr), tea.WithContext(ctx)).Run()
+	mgr.CloseAll() // incl. Ctrl+C and Connections a reload removed
+	if err != nil && !errors.Is(err, tea.ErrInterrupted) && !errors.Is(err, tea.ErrProgramKilled) {
 		log.Fatal(err)
 	}
 }

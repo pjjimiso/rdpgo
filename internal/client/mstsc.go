@@ -47,6 +47,9 @@ func (Mstsc) Run(ctx context.Context, t hosts.Target, addr string, port int, out
 		return err
 	}
 
+	// ctx cancel kills mstsc.exe (WSL interop proxy). Unverified (#8):
+	// that this closes the Windows window. If not, use taskkill.exe
+	// /PID <windows pid> in cmd.Cancel.
 	cmd := exec.CommandContext(ctx, mstscExe, path)
 	cmd.Stdout, cmd.Stderr = out, out
 	cmd.WaitDelay = 2 * time.Second // don't hang on pipes held by children

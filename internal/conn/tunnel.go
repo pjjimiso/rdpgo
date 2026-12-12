@@ -41,6 +41,8 @@ func openTunnel(ctx context.Context, t hosts.Target, stderr io.Writer) (*tunnel,
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = stopGrace
 	cmd.Stderr = stderr
+	// Backstop if rdpgo dies without CloseAll (e.g. SIGKILL).
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 	if err := cmd.Start(); err != nil {
 		cancel()
 		return nil, err
