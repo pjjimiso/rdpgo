@@ -10,4 +10,4 @@ Tunnels are opened by Linux OpenSSH inside WSL, and the Windows Remote Desktop c
 
 - Requires `networkingMode=Mirrored` (or `localhostForwarding` in NAT mode). If that changes, every tunneled Connection breaks.
 - Only `127.0.0.1` is shared: `127.0.0.2+` is refused from Windows and `*.localhost` doesn't resolve (tested 2026-12-11). So every tunneled Connection shares one Windows saved-credential slot (`TERMSRV/127.0.0.1`) and one remembered-username hint. rdpgo puts the Target's `User` in the `.rdp` file and always prompts for the password; per-Target saved passwords are deferred.
-- Tunnels use `ssh -N -o BatchMode=yes -o LogLevel=ERROR`, so jump hosts need key or agent login, and their login banners are suppressed.
+- Tunnels use `ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o LogLevel=ERROR`, so jump hosts need key or agent login, a Tunnel that can't bind its local port fails at once, and login banners are suppressed. Verbose mode swaps `-o LogLevel=ERROR` for `-v`.
