@@ -107,6 +107,19 @@ func (s *Store) Lines(alias string) []Line {
 	return append([]Line(nil), s.lines[alias]...)
 }
 
+// Since returns alias's in-memory lines from src at or after t.
+func (s *Store) Since(alias string, src Source, t time.Time) []Line {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Line
+	for _, l := range s.lines[alias] {
+		if l.Source == src && !l.Time.Before(t) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
 // appendFile opens per line: simple, and safe across restarts.
 func (s *Store) appendFile(alias string, l Line) error {
 	if err := os.MkdirAll(s.dir, 0o755); err != nil {
