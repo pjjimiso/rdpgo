@@ -32,20 +32,25 @@ func fakeMstsc(t *testing.T, body string) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
-// next returns the next StateEvent or fails after a timeout.
+// next returns the next StateEvent, skipping LogEvents, or fails
+// after a timeout.
 func next(t *testing.T, m *conn.Manager) conn.StateEvent {
 	t.Helper()
-	select {
-	case ev := <-m.Events():
-		se, ok := ev.(conn.StateEvent)
-		if !ok {
-			t.Fatalf("got %T, want StateEvent", ev)
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-m.Events():
+			switch ev := ev.(type) {
+			case conn.StateEvent:
+				return ev
+			case conn.LogEvent:
+			default:
+				t.Fatalf("got %T, want StateEvent", ev)
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for event")
 		}
-		return se
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for event")
 	}
-	return conn.StateEvent{}
 }
 
 func TestDirectExitZero(t *testing.T) {

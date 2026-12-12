@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pjjimiso/rdpgo/internal/hosts"
 )
@@ -27,7 +29,7 @@ func (Mstsc) Available() error {
 
 // Run writes a temp .rdp file, launches mstsc.exe on it, waits for
 // exit, then deletes the file.
-func (Mstsc) Run(ctx context.Context, t hosts.Target, addr string, port int) error {
+func (Mstsc) Run(ctx context.Context, t hosts.Target, addr string, port int, out io.Writer) error {
 	f, err := os.CreateTemp("", "rdpgo-*.rdp")
 	if err != nil {
 		return err
@@ -45,7 +47,13 @@ func (Mstsc) Run(ctx context.Context, t hosts.Target, addr string, port int) err
 		return err
 	}
 
-	err = exec.CommandContext(ctx, mstscExe, path).Run()
+	cmd := exec.CommandContext(ctx, mstscExe, path)
+	cmd.Stdout, cmd.Stderr = out, out
+	cmd.WaitDelay = 2 * time.Second // don't hang on pipes held by children
+	err = cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil // exited 0; output may be cut short
+	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		return fmt.Errorf("mstsc exited with exit code %d", exit.ExitCode())
