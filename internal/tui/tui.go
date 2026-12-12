@@ -156,7 +156,9 @@ func New(path string, targets []hosts.Target, missing bool, mgr *conn.Manager) M
 	l.SetStatusBarItemName("target", "targets")
 	// Default Quit is q+esc; esc must only leave the filter.
 	l.KeyMap.Quit = quitKey
-	l.AdditionalShortHelpKeys = func() []key.Binding { return []key.Binding{connectKey, disconnKey, verboseKey, editKey, reloadKey, tabKey} }
+	l.AdditionalShortHelpKeys = func() []key.Binding {
+		return []key.Binding{connectKey, disconnKey, verboseKey, editKey, reloadKey, tabKey}
+	}
 
 	v := viewport.New()
 	v.SoftWrap = true
