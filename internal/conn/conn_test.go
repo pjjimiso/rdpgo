@@ -154,6 +154,42 @@ func TestJumpHostNotSupportedYet(t *testing.T) {
 	}
 }
 
+func TestReloadLeavesConnectionAlone(t *testing.T) {
+	out := t.TempDir()
+	fakeMstsc(t, `echo $$ > "`+out+`/pid"; exec sleep 30`)
+	m := conn.New(client.Mstsc{})
+	if err := m.Connect(web); err != nil {
+		t.Fatal(err)
+	}
+	next(t, m) // Connected
+
+	// Reload: web is renamed away.
+	reloaded, err := hosts.Parse(strings.NewReader("Host web2\n  HostName web.example.com\n  ProxyJump none\n"))
+	if err != nil || len(reloaded) != 1 {
+		t.Fatalf("parse: %v %+v", err, reloaded)
+	}
+	select {
+	case ev := <-m.Events():
+		t.Fatalf("unexpected event %+v", ev)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if s := m.State("web"); s != conn.Connected {
+		t.Fatalf("state %v, want Connected", s)
+	}
+
+	pid, err := os.ReadFile(filepath.Join(out, "pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.CloseAll()
+	if ev := next(t, m); ev.Alias != "web" || ev.State != conn.Idle || ev.Err != nil {
+		t.Fatalf("got %+v, want web Idle", ev)
+	}
+	if err := exec.Command("kill", "-0", strings.TrimSpace(string(pid))).Run(); err == nil {
+		t.Errorf("client pid %s still running", pid)
+	}
+}
+
 func TestDirectExitNonZeroFails(t *testing.T) {
 	fakeMstsc(t, "exit 1")
 	m := conn.New(client.Mstsc{})

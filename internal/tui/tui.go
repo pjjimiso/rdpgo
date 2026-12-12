@@ -2,7 +2,11 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
 	"strings"
 
 	"charm.land/bubbles/v2/key"
@@ -70,7 +74,14 @@ func details(t hosts.Target) string {
 	return b.String()
 }
 
-var connectKey = key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "connect"))
+var (
+	connectKey = key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "connect"))
+	editKey    = key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit hosts"))
+	reloadKey  = key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reload"))
+)
+
+// editedMsg: the editor exited.
+type editedMsg struct{ err error }
 
 // eventMsg carries a Connection manager event into Update.
 type eventMsg struct{ ev conn.Event }
@@ -79,29 +90,62 @@ type eventMsg struct{ ev conn.Event }
 type Model struct {
 	list          list.Model
 	conn          *conn.Manager
+	path          string // hosts file
 	hint          string // shown when the hosts file is missing
 	width, height int
 }
 
-// New builds the TUI. If missingPath is set, the list is empty
-// and a hint names the hosts file to create.
-func New(targets []hosts.Target, missingPath string, mgr *conn.Manager) Model {
-	items := make([]list.Item, len(targets))
-	for i, t := range targets {
-		items[i] = item{t: t, state: mgr.State(t.Alias)}
-	}
-	l := list.New(items, list.NewDefaultDelegate(), 0, 0)
+// New builds the TUI for the hosts file at path. If missing, the
+// list is empty and a hint says how to create it.
+func New(path string, targets []hosts.Target, missing bool, mgr *conn.Manager) Model {
+	l := list.New(nil, list.NewDefaultDelegate(), 0, 0)
 	l.Title = "rdpgo"
 	l.SetStatusBarItemName("target", "targets")
 	// Default Quit is q+esc; esc must only leave the filter.
 	l.KeyMap.Quit = key.NewBinding(key.WithKeys("q"), key.WithHelp("q", "quit"))
-	l.AdditionalShortHelpKeys = func() []key.Binding { return []key.Binding{connectKey} }
+	l.AdditionalShortHelpKeys = func() []key.Binding { return []key.Binding{connectKey, editKey, reloadKey} }
 
-	m := Model{list: l, conn: mgr}
-	if missingPath != "" {
-		m.hint = "No hosts file. Create " + missingPath
-	}
+	m := Model{list: l, conn: mgr, path: path}
+	m.setTargets(targets, missing)
 	return m
+}
+
+// setTargets replaces the Target list only; Connections are untouched.
+func (m *Model) setTargets(targets []hosts.Target, missing bool) {
+	m.hint = ""
+	if missing {
+		m.hint = "No hosts file at " + m.path + ". Press e to create it from an example."
+	}
+	items := make([]list.Item, len(targets))
+	for i, t := range targets {
+		items[i] = item{t: t, state: m.conn.State(t.Alias)}
+	}
+	m.list.SetItems(items)
+}
+
+// reload re-reads the hosts file.
+func (m *Model) reload() tea.Cmd {
+	targets, err := hosts.Load(m.path)
+	missing := errors.Is(err, fs.ErrNotExist)
+	if err != nil && !missing {
+		return m.list.NewStatusMessage("reload: " + err.Error())
+	}
+	m.setTargets(targets, missing)
+	return m.list.NewStatusMessage("Reloaded hosts file")
+}
+
+// edit opens the hosts file in $EDITOR (default vi), creating it
+// from the example first if missing.
+func (m *Model) edit() tea.Cmd {
+	if err := hosts.CreateExample(m.path); err != nil && !errors.Is(err, fs.ErrExist) {
+		return m.list.NewStatusMessage("create hosts file: " + err.Error())
+	}
+	args := strings.Fields(os.Getenv("EDITOR"))
+	if len(args) == 0 {
+		args = []string{"vi"}
+	}
+	c := exec.Command(args[0], append(args[1:], m.path)...)
+	return tea.ExecProcess(c, func(err error) tea.Msg { return editedMsg{err} })
 }
 
 func (m Model) Init() tea.Cmd { return m.waitEvent() }
@@ -121,9 +165,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.applyState(ev)
 		}
 		return m, m.waitEvent()
+	case editedMsg:
+		if msg.err != nil {
+			return m, m.list.NewStatusMessage("editor: " + msg.err.Error())
+		}
+		return m, m.reload()
 	case tea.KeyPressMsg:
-		if m.list.FilterState() != list.Filtering && key.Matches(msg, connectKey) {
-			return m, m.connect()
+		if m.list.FilterState() != list.Filtering {
+			switch {
+			case key.Matches(msg, connectKey):
+				return m, m.connect()
+			case key.Matches(msg, editKey):
+				return m, m.edit()
+			case key.Matches(msg, reloadKey):
+				return m, m.reload()
+			}
 		}
 	}
 	var cmd tea.Cmd

@@ -19,14 +19,14 @@ func main() {
 		log.Fatal(err)
 	}
 	targets, err := hosts.Load(path)
-	var missing string
-	if errors.Is(err, fs.ErrNotExist) {
-		missing = path
-	} else if err != nil {
+	missing := errors.Is(err, fs.ErrNotExist)
+	if err != nil && !missing {
 		log.Fatal(err)
 	}
 	mgr := conn.New(client.Mstsc{})
-	if _, err := tea.NewProgram(tui.New(targets, missing, mgr)).Run(); err != nil {
+	_, err = tea.NewProgram(tui.New(path, targets, missing, mgr)).Run()
+	mgr.CloseAll() // incl. Connections whose Target a reload removed
+	if err != nil {
 		log.Fatal(err)
 	}
 }

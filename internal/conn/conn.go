@@ -43,13 +43,18 @@ type Manager struct {
 	client client.Client
 	events *queue
 
+	ctx    context.Context // canceled by CloseAll
+	cancel context.CancelFunc
+	wg     sync.WaitGroup // running Connections
+
 	mu     sync.Mutex
 	states map[string]State
 }
 
 // New returns a Manager that launches c.
 func New(c client.Client) *Manager {
-	return &Manager{client: c, events: newQueue(), states: map[string]State{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Manager{client: c, events: newQueue(), states: map[string]State{}, ctx: ctx, cancel: cancel}
 }
 
 // Events streams StateEvents in order. Never closed.
@@ -77,15 +82,24 @@ func (m *Manager) Connect(t hosts.Target) error {
 		return ErrAlreadyConnected
 	}
 	m.setLocked(t.Alias, Connected, nil)
+	m.wg.Add(1)
 	go func() {
-		err := m.client.Run(context.Background(), t, t.Address, t.Port)
-		if err != nil {
+		defer m.wg.Done()
+		err := m.client.Run(m.ctx, t, t.Address, t.Port)
+		if err != nil && m.ctx.Err() == nil {
 			m.set(t.Alias, Failed, err)
 			return
 		}
 		m.set(t.Alias, Idle, nil)
 	}()
 	return nil
+}
+
+// CloseAll stops every Connection and waits for it to exit.
+// Minimal for #10; #8 owns quit/disconnect.
+func (m *Manager) CloseAll() {
+	m.cancel()
+	m.wg.Wait()
 }
 
 // set records a state and emits it. Push is under mu so events
