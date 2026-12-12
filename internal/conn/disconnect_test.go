@@ -13,6 +13,7 @@ import (
 	"github.com/pjjimiso/rdpgo/internal/client"
 	"github.com/pjjimiso/rdpgo/internal/conn"
 	"github.com/pjjimiso/rdpgo/internal/hosts"
+	"github.com/pjjimiso/rdpgo/internal/logs"
 )
 
 // lines reads a file of one value per line.
@@ -140,6 +141,15 @@ func TestDisconnectStopsTunnelAndClient(t *testing.T) {
 	assertGone(t, mstscPids)
 	if got := m.Active(); got != 0 {
 		t.Errorf("Active() = %d, want 0", got)
+	}
+	var log []string
+	for _, l := range m.Log("prod") {
+		if l.Source == logs.Rdpgo {
+			log = append(log, l.Text)
+		}
+	}
+	if s := strings.Join(log, "\n"); !strings.Contains(s, "disconnecting") || !strings.Contains(s, "disconnected") {
+		t.Errorf("rdpgo log lacks disconnect lines:\n%s", s)
 	}
 	if err := m.Connect(prod); err != nil {
 		t.Fatalf("reconnect: %v", err)

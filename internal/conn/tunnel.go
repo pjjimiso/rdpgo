@@ -3,6 +3,7 @@ package conn
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os/exec"
 	"strconv"
@@ -28,7 +29,8 @@ type tunnel struct {
 }
 
 // openTunnel starts ssh forwarding a free loopback port to t.
-func openTunnel(ctx context.Context, t hosts.Target) (*tunnel, error) {
+// ssh stderr goes to stderr.
+func openTunnel(ctx context.Context, t hosts.Target, stderr io.Writer) (*tunnel, error) {
 	port, err := freePort()
 	if err != nil {
 		return nil, err
@@ -37,6 +39,7 @@ func openTunnel(ctx context.Context, t hosts.Target) (*tunnel, error) {
 	cmd := exec.CommandContext(ctx, "ssh", sshArgs(t, port)...)
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = stopGrace
+	cmd.Stderr = stderr
 	// Backstop if rdpgo dies without CloseAll (e.g. SIGKILL).
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 	if err := cmd.Start(); err != nil {
