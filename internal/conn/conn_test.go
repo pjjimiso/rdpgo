@@ -154,6 +154,13 @@ var prod = hosts.Target{Alias: "prod", Address: "prod.example.com", Port: 3390, 
 // pid to dir, then becomes a listener on the -L local port.
 func fakeSSH(t *testing.T) (dir string) {
 	t.Helper()
+	return fakeSSHBody(t, "exec $SOCAT TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork OPEN:/dev/null")
+}
+
+// fakeSSHBody is fakeSSH with a custom body. The body sees $port
+// (the -L local port), $SOCAT and $DIR.
+func fakeSSHBody(t *testing.T, body string) (dir string) {
+	t.Helper()
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("bash not found")
@@ -164,14 +171,14 @@ func fakeSSH(t *testing.T) (dir string) {
 	}
 	dir = t.TempDir()
 	script := "#!" + bash + `
-printf '%s\n' "$@" > "` + dir + `/args"
-echo $$ > "` + dir + `/pid"
-echo $$ >> "` + dir + `/pids"
+DIR="` + dir + `" SOCAT="` + socat + `"
+printf '%s\n' "$@" > "$DIR/args"
+echo $$ > "$DIR/pid"
+echo $$ >> "$DIR/pids"
 while [ $# -gt 0 ]; do [ "$1" = -L ] && L=$2; shift; done
-echo "$L" >> "` + dir + `/forwards"
+echo "$L" >> "$DIR/forwards"
 IFS=: read -r _ port _ <<< "$L"
-exec ` + socat + ` TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork OPEN:/dev/null
-`
+` + body + "\n"
 	bin := t.TempDir()
 	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -323,5 +330,116 @@ func TestDirectExitNonZeroFails(t *testing.T) {
 	}
 	if !strings.Contains(ev.Err.Error(), "exit code 1") {
 		t.Errorf("error %q lacks exit code", ev.Err)
+	}
+}
+
+func TestTunnelSSHExitsEarlyFails(t *testing.T) {
+	fakeMstsc(t, "exit 0")
+	fakeSSHBody(t, "echo 'Permission denied (publickey).' >&2; exit 255")
+	m := conn.New(client.Mstsc{})
+	if err := m.Connect(prod); err != nil {
+		t.Fatal(err)
+	}
+	next(t, m) // Tunneling
+	ev := next(t, m)
+	if ev.State != conn.Failed || ev.Err == nil {
+		t.Fatalf("got %+v, want Failed with error", ev)
+	}
+	for _, want := range []string{"Permission denied (publickey)", "exit code 255"} {
+		if !strings.Contains(ev.Err.Error(), want) {
+			t.Errorf("error %q lacks %q", ev.Err, want)
+		}
+	}
+}
+
+// gone fails if the pid saved in dir/pid still exists.
+func gone(t *testing.T, dir string) {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, "pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Errorf("pid %d still exists (kill -0: %v)", pid, err)
+	}
+}
+
+func TestTunnelNotReadyTimesOut(t *testing.T) {
+	fakeMstsc(t, "exit 0")
+	dir := fakeSSHBody(t, "exec sleep 30")
+	m := conn.New(client.Mstsc{})
+	m.ReadyTimeout = 300 * time.Millisecond
+	if err := m.Connect(prod); err != nil {
+		t.Fatal(err)
+	}
+	next(t, m) // Tunneling
+	ev := next(t, m)
+	if ev.State != conn.Failed || ev.Err == nil {
+		t.Fatalf("got %+v, want Failed with error", ev)
+	}
+	if !strings.Contains(ev.Err.Error(), "not ready") {
+		t.Errorf("error %q lacks %q", ev.Err, "not ready")
+	}
+	gone(t, dir)
+}
+
+func TestTunnelDiesWhileConnectedFails(t *testing.T) {
+	out := t.TempDir()
+	fakeMstsc(t, `echo $$ > "`+out+`/pid"; exec sleep 1`)
+	fakeSSHBody(t, `$SOCAT TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork OPEN:/dev/null &
+sleep 0.3; kill $!; wait; echo 'Connection reset' >&2; exit 1`)
+	m := conn.New(client.Mstsc{})
+	if err := m.Connect(prod); err != nil {
+		t.Fatal(err)
+	}
+	next(t, m) // Tunneling
+	next(t, m) // Connected
+	ev := next(t, m)
+	if ev.State != conn.Failed || ev.Err == nil || !strings.Contains(ev.Err.Error(), "Connection reset") {
+		t.Fatalf("got %+v, want Failed with ssh error", ev)
+	}
+	b, err := os.ReadFile(filepath.Join(out, "pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err := syscall.Kill(pid, 0); err != nil {
+		t.Errorf("mstsc pid %d stopped: %v", pid, err)
+	}
+	// mstsc exits later: Target stays Failed.
+	select {
+	case ev := <-m.Events():
+		t.Fatalf("unexpected event %+v", ev)
+	case <-time.After(1500 * time.Millisecond):
+	}
+	if s := m.State("prod"); s != conn.Failed {
+		t.Errorf("state %v, want Failed", s)
+	}
+}
+
+func TestTunnelRetryAfterFailed(t *testing.T) {
+	fakeMstsc(t, "exit 0")
+	fakeSSHBody(t, "echo 'Permission denied (publickey).' >&2; exit 255")
+	m := conn.New(client.Mstsc{})
+	if err := m.Connect(prod); err != nil {
+		t.Fatal(err)
+	}
+	next(t, m) // Tunneling
+	if ev := next(t, m); ev.State != conn.Failed {
+		t.Fatalf("got %+v, want Failed", ev)
+	}
+
+	fakeSSH(t) // key fixed
+	if err := m.Connect(prod); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []conn.State{conn.Tunneling, conn.Connected, conn.Idle} {
+		if ev := next(t, m); ev.State != want || ev.Err != nil {
+			t.Fatalf("got %+v, want %v with no error", ev, want)
+		}
 	}
 }

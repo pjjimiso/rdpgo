@@ -2,6 +2,7 @@ package conn
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -92,12 +93,29 @@ func (tun *tunnel) ready(ctx context.Context) error {
 		}
 		select {
 		case <-tun.done:
-			return fmt.Errorf("ssh exited: %v", tun.err)
+			return errSSHExited
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(pollEvery):
 		}
 	}
+}
+
+var errSSHExited = errors.New("ssh exited")
+
+// exitErr describes ssh's exit, with its error output. Call after done.
+func (tun *tunnel) exitErr(stderr string) error {
+	msg := "ssh exited"
+	var ee *exec.ExitError
+	if errors.As(tun.err, &ee) && ee.ExitCode() >= 0 {
+		msg += fmt.Sprintf(" with exit code %d", ee.ExitCode())
+	} else if tun.err != nil {
+		msg += ": " + tun.err.Error()
+	}
+	if stderr != "" {
+		msg += ": " + stderr
+	}
+	return errors.New(msg)
 }
 
 // close stops ssh and waits for it.
