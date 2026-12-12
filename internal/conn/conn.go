@@ -5,7 +5,9 @@ package conn
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
+	"time"
 
 	"github.com/pjjimiso/rdpgo/internal/client"
 	"github.com/pjjimiso/rdpgo/internal/hosts"
@@ -37,6 +39,9 @@ func (StateEvent) isEvent() {}
 
 // Manager owns all Connections, keyed by Target alias.
 type Manager struct {
+	// ReadyTimeout bounds the wait for a Tunnel. Set before Connect.
+	ReadyTimeout time.Duration
+
 	client client.Client
 	events *queue
 
@@ -51,7 +56,7 @@ type Manager struct {
 // New returns a Manager that launches c.
 func New(c client.Client) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Manager{client: c, events: newQueue(), states: map[string]State{}, ctx: ctx, cancel: cancel}
+	return &Manager{ReadyTimeout: 15 * time.Second, client: c, events: newQueue(), states: map[string]State{}, ctx: ctx, cancel: cancel}
 }
 
 // Events streams StateEvents in order. Never closed.
@@ -98,12 +103,18 @@ func (m *Manager) CloseAll() {
 // run drives one Connection to its end state. A cancel from
 // CloseAll ends it as Idle, not Failed.
 func (m *Manager) run(ctx context.Context, t hosts.Target) {
-	if err := m.open(ctx, t); err != nil && ctx.Err() == nil {
+	err := m.open(ctx, t)
+	switch {
+	case err == errReported:
+	case err != nil && ctx.Err() == nil:
 		m.set(t.Alias, Failed, err)
-		return
+	default:
+		m.set(t.Alias, Idle, nil)
 	}
-	m.set(t.Alias, Idle, nil)
 }
+
+// errReported: open already set the end state.
+var errReported = errors.New("reported")
 
 // open runs the client, through a Tunnel if t has a Jump host.
 // The Tunnel is stopped and waited for before it returns.
@@ -115,13 +126,37 @@ func (m *Manager) open(ctx context.Context, t hosts.Target) error {
 			return err
 		}
 		defer tun.close()
-		if err := tun.ready(ctx); err != nil {
+		rctx, cancel := context.WithTimeout(ctx, m.ReadyTimeout)
+		err = tun.ready(rctx)
+		cancel()
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return fmt.Errorf("tunnel not ready after %v", m.ReadyTimeout)
+		}
+		if err != nil {
 			return err
 		}
-		addr, port = loopback, tun.port
 		m.set(t.Alias, Connected, nil)
+		return m.watch(ctx, t, tun)
 	}
 	return m.client.Run(ctx, t, addr, port)
+}
+
+// watch runs the client through tun. If tun dies first, the Target
+// is Failed at once and the client is left running.
+func (m *Manager) watch(ctx context.Context, t hosts.Target, tun *tunnel) error {
+	done := make(chan error, 1)
+	go func() { done <- m.client.Run(ctx, t, loopback, tun.port) }()
+	select {
+	case err := <-done:
+		return err
+	case <-tun.done:
+		if ctx.Err() != nil {
+			return <-done
+		}
+		m.set(t.Alias, Failed, fmt.Errorf("tunnel died: %w", tun.exitErr()))
+		<-done
+		return errReported
+	}
 }
 
 // set records a state and emits it. Push is under mu so events
