@@ -85,6 +85,7 @@ var (
 	editKey    = key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit hosts"))
 	reloadKey  = key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reload"))
 	disconnKey = key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "disconnect"))
+	verboseKey = key.NewBinding(key.WithKeys("v"), key.WithHelp("v", "verbose (re)connect"))
 	tabKey     = key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "switch pane"))
 	quitKey    = key.NewBinding(key.WithKeys("q"), key.WithHelp("q", "quit"))
 	forceKey   = key.NewBinding(key.WithKeys("ctrl+c"))
@@ -139,7 +140,7 @@ func New(path string, targets []hosts.Target, missing bool, mgr *conn.Manager) M
 	l.SetStatusBarItemName("target", "targets")
 	// Default Quit is q+esc; esc must only leave the filter.
 	l.KeyMap.Quit = quitKey
-	l.AdditionalShortHelpKeys = func() []key.Binding { return []key.Binding{connectKey, disconnKey, editKey, reloadKey, tabKey} }
+	l.AdditionalShortHelpKeys = func() []key.Binding { return []key.Binding{connectKey, disconnKey, verboseKey, editKey, reloadKey, tabKey} }
 
 	v := viewport.New()
 	v.SoftWrap = true
@@ -247,7 +248,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				return m, nil
 			case key.Matches(msg, connectKey):
-				return m, m.connect()
+				return m, m.connect(false)
+			case key.Matches(msg, verboseKey):
+				return m, m.connect(true)
 			case key.Matches(msg, editKey):
 				return m, m.edit()
 			case key.Matches(msg, reloadKey):
@@ -302,13 +305,18 @@ func (m *Model) syncLog() {
 	}
 }
 
-// connect opens a Connection to the highlighted Target.
-func (m *Model) connect() tea.Cmd {
+// connect opens a Connection to the highlighted Target. verbose:
+// ssh -v, reconnecting if open.
+func (m *Model) connect(verbose bool) tea.Cmd {
 	it, ok := m.list.SelectedItem().(item)
 	if !ok {
 		return nil
 	}
-	if err := m.conn.Connect(it.t); err != nil {
+	connect := m.conn.Connect
+	if verbose {
+		connect = m.conn.ConnectVerbose
+	}
+	if err := connect(it.t); err != nil {
 		msg := err.Error()
 		if err == conn.ErrAlreadyConnected {
 			msg = it.t.Alias + " is already connected"

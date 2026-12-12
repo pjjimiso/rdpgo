@@ -116,8 +116,50 @@ func (m *Manager) Connect(t hosts.Target) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if s := m.states[t.Alias]; s == Tunneling || s == Connected {
+	return m.connectLocked(t, false)
+}
+
+// ConnectVerbose is Connect with ssh -v. An open Connection is
+// disconnected first; the verbose one starts once it is Idle.
+func (m *Manager) ConnectVerbose(t hosts.Target) error {
+	if err := m.client.Available(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	h := m.cancels[t.Alias]
+	if h == nil || !m.isOpen(t.Alias) {
+		return m.connectLocked(t, true)
+	}
+	m.logLocked(t.Alias, logs.Rdpgo, "disconnecting for verbose reconnect")
+	h.cancel()
+	m.wg.Add(1) // old run is still counted, so safe vs CloseAll
+	go func() {
+		defer m.wg.Done()
+		<-h.done // old ssh and client have exited
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.ctx.Err() != nil {
+			return // CloseAll
+		}
+		if err := m.connectLocked(t, true); err != nil {
+			m.logLocked(t.Alias, logs.Rdpgo, "verbose reconnect: "+err.Error())
+		}
+	}()
+	return nil
+}
+
+// connectLocked starts a Connection. Caller holds mu.
+func (m *Manager) connectLocked(t hosts.Target, verbose bool) error {
+	if m.isOpen(t.Alias) {
 		return ErrAlreadyConnected
+	}
+	if verbose {
+		text := "verbose Connection (ssh -v)"
+		if t.JumpHost == "" {
+			text = "verbose Connection (direct: no ssh)"
+		}
+		m.logLocked(t.Alias, logs.Rdpgo, text)
 	}
 	first := Connected
 	if t.JumpHost != "" {
@@ -126,13 +168,13 @@ func (m *Manager) Connect(t hosts.Target) error {
 		m.logLocked(t.Alias, logs.Rdpgo, fmt.Sprintf("connecting to %s:%d", t.Address, t.Port))
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
-	h := &handle{cancel}
+	h := &handle{cancel: cancel, done: make(chan struct{})}
 	m.cancels[t.Alias] = h
 	m.setLocked(t.Alias, first, nil)
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		m.run(ctx, t, h)
+		m.run(ctx, t, verbose, h)
 	}()
 	return nil
 }
@@ -170,7 +212,10 @@ func (m *Manager) Active() int {
 }
 
 // handle lets run tell its own cancels entry from a newer one.
-type handle struct{ cancel context.CancelFunc }
+type handle struct {
+	cancel context.CancelFunc
+	done   chan struct{} // closed when run has set its end state
+}
 
 // CloseAll stops every Connection and waits for its processes to
 // exit. The Manager is unusable afterwards.
@@ -181,11 +226,12 @@ func (m *Manager) CloseAll() {
 
 // run drives one Connection to its end state. A cancel
 // (Disconnect, CloseAll) ends it as Idle, not Failed.
-func (m *Manager) run(ctx context.Context, t hosts.Target, h *handle) {
-	err := m.open(ctx, t)
+func (m *Manager) run(ctx context.Context, t hosts.Target, verbose bool, h *handle) {
+	err := m.open(ctx, t, verbose)
 	canceled := ctx.Err() != nil
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	defer close(h.done)
 	h.cancel()
 	if m.cancels[t.Alias] == h { // a reconnect after Failed may own it
 		delete(m.cancels, t.Alias)
@@ -209,7 +255,7 @@ var errReported = errors.New("reported")
 
 // open runs the client, through a Tunnel if t has a Jump host.
 // The Tunnel is stopped and waited for before it returns.
-func (m *Manager) open(ctx context.Context, t hosts.Target) error {
+func (m *Manager) open(ctx context.Context, t hosts.Target, verbose bool) error {
 	addr, port := t.Address, t.Port
 	var tun *tunnel
 	var sshExit func() error
@@ -218,7 +264,7 @@ func (m *Manager) open(ctx context.Context, t hosts.Target) error {
 		sshOut := m.output(t.Alias, logs.SSH)
 		defer sshOut.Close() // after tun.close: ssh has exited
 		var err error
-		tun, err = openTunnel(ctx, t, sshOut)
+		tun, err = openTunnel(ctx, t, verbose, sshOut)
 		if err != nil {
 			return err
 		}
