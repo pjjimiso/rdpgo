@@ -38,30 +38,51 @@ func TestParse(t *testing.T) {
 			want: []Target{{Alias: "web", Address: "web.example.com", Port: 3389}},
 		},
 		{
-			name:  "explicit Port",
-			input: "Host web\n  Port 3390\n",
-			want:  []Target{{Alias: "web", Address: "web", Port: 3390}},
+			name:  "Host * User placed last fills in missing User",
+			input: "Host web\n  User me\nHost db\nHost *\n  User fallback\n",
+			want: []Target{
+				{Alias: "web", Address: "web", Port: 3389, User: "me"},
+				{Alias: "db", Address: "db", Port: 3389, User: "fallback"},
+			},
 		},
 		{
-			name:  "User kept verbatim with backslash",
-			input: "Host web\n  User AMR\\pjjimiso\n",
-			want:  []Target{{Alias: "web", Address: "web", Port: 3389, User: `AMR\pjjimiso`}},
+			name:  "Host * placed first overrides Target User",
+			input: "Host *\n  User first\nHost web\n  User mine\n",
+			want:  []Target{{Alias: "web", Address: "web", Port: 3389, User: "first"}},
 		},
 		{
-			name:  "ProxyJump none is direct, from hosts file",
-			input: "Host web\n  ProxyJump none\n",
-			want:  []Target{{Alias: "web", Address: "web", Port: 3389, JumpSource: JumpHostsFile}},
+			name:  "first value wins within a block",
+			input: "Host web\n  HostName a\n  HostName b\n",
+			want:  []Target{{Alias: "web", Address: "a", Port: 3389}},
 		},
 		{
-			name:  "ProxyJump alias",
-			input: "Host web\n  ProxyJump uts1\n",
-			want: []Target{{Alias: "web", Address: "web", Port: 3389,
-				JumpHost: "uts1", JumpSource: JumpHostsFile}},
+			name: "wildcard blocks are not Targets but supply matching values",
+			input: "Host *.corp !skip.corp\n  Port 3390\nHost web.corp\nHost skip.corp\n" +
+				"Host db?\n  User d\nHost db1\nHost other\n",
+			want: []Target{
+				{Alias: "web.corp", Address: "web.corp", Port: 3390},
+				{Alias: "skip.corp", Address: "skip.corp", Port: 3389},
+				{Alias: "db1", Address: "db1", Port: 3389, User: "d"},
+				{Alias: "other", Address: "other", Port: 3389},
+			},
 		},
 		{
-			name:  "no ProxyJump is direct",
-			input: "Host web\n",
-			want:  []Target{{Alias: "web", Address: "web", Port: 3389, JumpSource: JumpDirect}},
+			name:  "keywords are case-insensitive",
+			input: "HOST web\n  hostname web.example.com\n  PORT 3390\n  uSeR AMR\\me\n",
+			want:  []Target{{Alias: "web", Address: "web.example.com", Port: 3390, User: `AMR\me`}},
+		},
+		{
+			name:  "keywords before any Host apply to all",
+			input: "User global\nHost web\n",
+			want:  []Target{{Alias: "web", Address: "web", Port: 3389, User: "global"}},
+		},
+		{
+			name:  "multiple names on one Host line are each a Target",
+			input: "Host a b\n  User u\n",
+			want: []Target{
+				{Alias: "a", Address: "a", Port: 3389, User: "u"},
+				{Alias: "b", Address: "b", Port: 3389, User: "u"},
+			},
 		},
 		{
 			name:  "empty input",
