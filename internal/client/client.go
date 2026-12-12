@@ -10,11 +10,18 @@ import (
 )
 
 // ErrUnavailable means the client can't run on this machine.
-var ErrUnavailable = errors.New("mstsc not available; Linux client not yet supported")
+var ErrUnavailable = errors.New("client not available")
+
+// unavailableError is ErrUnavailable with client-specific text.
+type unavailableError string
+
+func (e unavailableError) Error() string      { return string(e) }
+func (unavailableError) Is(target error) bool { return target == ErrUnavailable }
 
 // Client launches a Remote Desktop client.
 type Client interface {
-	// Available returns ErrUnavailable if the client can't run here.
+	// Available returns an error matching ErrUnavailable if the
+	// client can't run here.
 	Available() error
 	// Run opens t at addr:port and blocks until the client exits.
 	// Its stdout and stderr go to out. Non-zero exit is an error.

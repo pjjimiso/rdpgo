@@ -1,6 +1,8 @@
 package hosts
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 )
@@ -14,13 +16,17 @@ func Path() (string, error) {
 	return filepath.Join(dir, "rdpgo", "hosts"), nil
 }
 
-// Load parses the hosts file at path.
-// A missing file gives an error matching fs.ErrNotExist.
-func Load(path string) ([]Target, error) {
+// Load parses the hosts file at path. A missing file is not an
+// error: it gives no Targets and missing true.
+func Load(path string) (targets []Target, missing bool, err error) {
 	f, err := os.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, true, nil
+	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer f.Close()
-	return Parse(f)
+	targets, err = Parse(f)
+	return targets, false, err
 }

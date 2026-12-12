@@ -110,9 +110,9 @@ func TestTwoTunnelsAtOnce(t *testing.T) {
 	if m.State("prod") != conn.Connected || m.State("db") != conn.Connected {
 		t.Fatalf("states %v %v, want both Connected", m.State("prod"), m.State("db"))
 	}
-	fw := lines(t, filepath.Join(dir, "forwards"))
+	fw := lines(t, filepath.Join(dir, "tunnels"))
 	if len(fw) != 2 {
-		t.Fatalf("forwards %q, want 2", fw)
+		t.Fatalf("tunnels %q, want 2", fw)
 	}
 	if p0, p1 := strings.Split(fw[0], ":")[1], strings.Split(fw[1], ":")[1]; p0 == p1 {
 		t.Errorf("both Tunnels on local port %s", p0)

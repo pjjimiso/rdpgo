@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/list"
@@ -53,10 +54,10 @@ var (
 	logStyle     = lipgloss.NewStyle().PaddingLeft(2)
 )
 
-// details renders how t will connect.
-func details(t hosts.Target) string {
+// details renders how t will connect and, if open, its Connection.
+func details(t hosts.Target, info conn.Info, open bool, now time.Time) string {
 	jump := "direct"
-	if t.JumpHost != "" {
+	if t.Tunneled() {
 		jump = fmt.Sprintf("%s (%s)", t.JumpHost, t.JumpSource)
 	}
 	user := t.User
@@ -69,13 +70,21 @@ func details(t hosts.Target) string {
 		{"Port", fmt.Sprint(t.Port)},
 		{"User", user},
 		{"Jump host", jump},
+		{"Local port", "-"},
+		{"Open for", "-"},
+	}
+	if info.Port > 0 {
+		rows[5][1] = fmt.Sprint(info.Port)
+	}
+	if open {
+		rows[6][1] = now.Sub(info.Since).Round(time.Second).String()
 	}
 	var b strings.Builder
 	for i, r := range rows {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		b.WriteString(labelStyle.Render(fmt.Sprintf("%-10s", r[0])) + r[1])
+		b.WriteString(labelStyle.Render(fmt.Sprintf("%-11s", r[0])) + r[1])
 	}
 	return b.String()
 }
@@ -109,6 +118,13 @@ type editedMsg struct{ err error }
 
 // eventMsg carries a Connection manager event into Update.
 type eventMsg struct{ ev conn.Event }
+
+// tickMsg redraws the "Open for" time.
+type tickMsg struct{}
+
+func tick() tea.Cmd {
+	return tea.Tick(time.Second, func(time.Time) tea.Msg { return tickMsg{} })
+}
 
 // quitStep is where a q quit is.
 type quitStep int
@@ -161,7 +177,7 @@ func (m *Model) setTargets(targets []hosts.Target, missing bool) {
 	}
 	items := make([]list.Item, len(targets))
 	for i, t := range targets {
-		items[i] = item{t: t, state: m.conn.State(t.Alias)}
+		items[i] = item{t: t, state: m.conn.State(t.Alias), err: m.conn.Err(t.Alias)}
 	}
 	m.list.SetItems(items)
 	m.syncLog()
@@ -169,9 +185,8 @@ func (m *Model) setTargets(targets []hosts.Target, missing bool) {
 
 // reload re-reads the hosts file.
 func (m *Model) reload() tea.Cmd {
-	targets, err := hosts.Load(m.path)
-	missing := errors.Is(err, fs.ErrNotExist)
-	if err != nil && !missing {
+	targets, missing, err := hosts.Load(m.path)
+	if err != nil {
 		return m.list.NewStatusMessage("reload: " + err.Error())
 	}
 	m.setTargets(targets, missing)
@@ -192,7 +207,7 @@ func (m *Model) edit() tea.Cmd {
 	return tea.ExecProcess(c, func(err error) tea.Msg { return editedMsg{err} })
 }
 
-func (m Model) Init() tea.Cmd { return m.waitEvent() }
+func (m Model) Init() tea.Cmd { return tea.Batch(m.waitEvent(), tick()) }
 
 // waitEvent blocks off the UI goroutine for the next manager event.
 func (m Model) waitEvent() tea.Cmd {
@@ -205,7 +220,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 		m.list.SetSize(msg.Width/2, msg.Height)
 		m.log.SetWidth(msg.Width - msg.Width/2 - 1 - logStyle.GetHorizontalFrameSize()) // 1 = border
-		detailsH := lipgloss.Height(detailsStyle.Render(details(hosts.Target{})))
+		detailsH := lipgloss.Height(detailsStyle.Render(details(hosts.Target{}, conn.Info{}, false, time.Time{})))
 		m.log.SetHeight(max(msg.Height-detailsH-1, 1)) // 1 = title
 		m.syncLog()
 	case eventMsg:
@@ -218,6 +233,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, m.waitEvent()
+	case tickMsg:
+		return m, tick()
 	case editedMsg:
 		if msg.err != nil {
 			return m, m.list.NewStatusMessage("editor: " + msg.err.Error())
@@ -232,7 +249,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.list.FilterState() != list.Filtering {
 			switch {
 			case key.Matches(msg, tabKey):
-				m.focus = 1 - m.focus
+				if m.focus == focusList {
+					m.focus = focusLog
+				} else {
+					m.focus = focusList
+				}
 				return m, nil
 			case key.Matches(msg, forceKey):
 				return m, tea.Quit // main closes Connections
@@ -317,13 +338,20 @@ func (m *Model) connect(verbose bool) tea.Cmd {
 		connect = m.conn.ConnectVerbose
 	}
 	if err := connect(it.t); err != nil {
-		msg := err.Error()
-		if err == conn.ErrAlreadyConnected {
-			msg = it.t.Alias + " is already connected"
-		}
-		return m.list.NewStatusMessage(msg)
+		return m.list.NewStatusMessage(connectErrMsg(it.t.Alias, err))
 	}
 	return nil
+}
+
+// connectErrMsg is the status text for a Connect error.
+func connectErrMsg(alias string, err error) string {
+	switch {
+	case errors.Is(err, conn.ErrAlreadyConnected):
+		return alias + " is already connected"
+	case errors.Is(err, conn.ErrClientOpen):
+		return alias + ": Remote Desktop still open"
+	}
+	return err.Error()
 }
 
 // applyState updates the item for ev.Alias, if listed.
@@ -348,7 +376,7 @@ func (m Model) View() tea.View {
 			title = logTitleOn.Render("Log")
 		}
 		right := lipgloss.JoinVertical(lipgloss.Left,
-			detailsStyle.Render(details(it.t)), title, logStyle.Render(m.log.View()))
+			detailsStyle.Render(m.details(it.t)), title, logStyle.Render(m.log.View()))
 		s = lipgloss.JoinHorizontal(lipgloss.Top, s,
 			rightStyle.Width(m.width-m.list.Width()).Height(m.height).Render(right))
 	}
@@ -361,6 +389,12 @@ func (m Model) View() tea.View {
 	v := tea.NewView(s)
 	v.AltScreen = true
 	return v
+}
+
+// details renders t with its live Connection info.
+func (m Model) details(t hosts.Target) string {
+	info, open := m.conn.Info(t.Alias)
+	return details(t, info, open, time.Now())
 }
 
 // prompt replaces the last line of s with msg.

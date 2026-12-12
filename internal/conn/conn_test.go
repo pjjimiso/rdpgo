@@ -176,7 +176,7 @@ printf '%s\n' "$@" > "$DIR/args"
 echo $$ > "$DIR/pid"
 echo $$ >> "$DIR/pids"
 while [ $# -gt 0 ]; do [ "$1" = -L ] && L=$2; shift; done
-echo "$L" >> "$DIR/forwards"
+echo "$L" >> "$DIR/tunnels"
 IFS=: read -r _ port _ <<< "$L"
 ` + body + "\n"
 	bin := t.TempDir()

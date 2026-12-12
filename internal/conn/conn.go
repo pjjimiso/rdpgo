@@ -27,10 +27,22 @@ const (
 )
 
 func (s State) String() string {
-	return [...]string{"Idle", "Tunneling", "Connected", "Failed"}[s]
+	switch s {
+	case Tunneling:
+		return "Tunneling"
+	case Connected:
+		return "Connected"
+	case Failed:
+		return "Failed"
+	}
+	return "Idle"
 }
 
-var ErrAlreadyConnected = errors.New("already connected")
+var (
+	ErrAlreadyConnected = errors.New("already connected")
+	// ErrClientOpen: the Tunnel died but the client is still running.
+	ErrClientOpen = errors.New("client still open")
+)
 
 // Event is something the Manager reports. Read from Manager.Events.
 type Event interface{ isEvent() }
@@ -52,6 +64,12 @@ type LogEvent struct {
 
 func (LogEvent) isEvent() {}
 
+// Info describes a running Connection.
+type Info struct {
+	Port  int       // local Tunnel port; 0 if direct or not ready
+	Since time.Time // when the Connection started
+}
+
 // Manager owns all Connections, keyed by Target alias.
 type Manager struct {
 	// ReadyTimeout bounds the wait for a Tunnel. Set before Connect.
@@ -64,10 +82,21 @@ type Manager struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup // running Connections
 
-	mu      sync.Mutex // guards states, cancels; orders log lines with events
-	states  map[string]State
-	cancels map[string]*handle // per running Connection
-	logs    *logs.Store
+	mu     sync.Mutex // guards states, errs, conns; orders log lines with events
+	states map[string]State
+	errs   map[string]error       // last error while Failed
+	conns  map[string]*connection // running Connections
+	logs   *logs.Store
+}
+
+// connection is one running Connection.
+type connection struct {
+	t       hosts.Target
+	verbose bool // ssh -v
+	cancel  context.CancelFunc
+	done    chan struct{} // closed when run has set its end state
+	since   time.Time
+	port    int // local Tunnel port once ready; guarded by Manager.mu
 }
 
 // Option configures a Manager.
@@ -84,7 +113,8 @@ func New(c client.Client, opts ...Option) *Manager {
 		client:       c,
 		events:       newQueue(),
 		states:       map[string]State{},
-		cancels:      map[string]*handle{},
+		errs:         map[string]error{},
+		conns:        map[string]*connection{},
 		logs:         logs.New("", logs.DefaultMax),
 		ctx:          ctx,
 		cancel:       cancel,
@@ -108,45 +138,64 @@ func (m *Manager) State(alias string) State {
 	return m.states[alias]
 }
 
-// Connect opens a Connection to t. It returns at once; progress
-// arrives on Events. A returned error means nothing changed.
-func (m *Manager) Connect(t hosts.Target) error {
-	if err := m.client.Available(); err != nil {
-		return err
-	}
+// Err returns the Target's last error while Failed, else nil.
+func (m *Manager) Err(alias string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.connectLocked(t, false)
+	return m.errs[alias]
 }
+
+// Info describes the Target's running Connection, if any.
+func (m *Manager) Info(alias string) (Info, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c := m.conns[alias]
+	if c == nil {
+		return Info{}, false
+	}
+	return Info{Port: c.port, Since: c.since}, true
+}
+
+// Connect opens a Connection to t. It returns at once; progress
+// arrives on Events. A returned error means nothing changed.
+func (m *Manager) Connect(t hosts.Target) error { return m.connect(t, false) }
 
 // ConnectVerbose is Connect with ssh -v. An open Connection is
 // disconnected first; the verbose one starts once it is Idle.
-func (m *Manager) ConnectVerbose(t hosts.Target) error {
+func (m *Manager) ConnectVerbose(t hosts.Target) error { return m.connect(t, true) }
+
+func (m *Manager) connect(t hosts.Target, verbose bool) error {
 	if err := m.client.Available(); err != nil {
 		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	h := m.cancels[t.Alias]
-	if h == nil || !m.isOpen(t.Alias) {
-		return m.connectLocked(t, true)
+	if c := m.conns[t.Alias]; verbose && c != nil && m.isOpen(t.Alias) {
+		m.reconnectLocked(c)
+		return nil
 	}
-	m.logLocked(t.Alias, logs.Rdpgo, "disconnecting for verbose reconnect")
-	h.cancel()
+	return m.connectLocked(t, verbose)
+}
+
+// reconnectLocked stops c, then starts it again verbose once it is
+// Idle. Caller holds mu.
+func (m *Manager) reconnectLocked(c *connection) {
+	alias := c.t.Alias
+	m.logLocked(alias, logs.Rdpgo, "disconnecting for verbose reconnect")
+	c.cancel()
 	m.wg.Add(1) // old run is still counted, so safe vs CloseAll
 	go func() {
 		defer m.wg.Done()
-		<-h.done // old ssh and client have exited
+		<-c.done // old ssh and client have exited
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if m.ctx.Err() != nil {
 			return // CloseAll
 		}
-		if err := m.connectLocked(t, true); err != nil {
-			m.logLocked(t.Alias, logs.Rdpgo, "verbose reconnect: "+err.Error())
+		if err := m.connectLocked(c.t, true); err != nil {
+			m.logLocked(alias, logs.Rdpgo, "verbose reconnect: "+err.Error())
 		}
 	}()
-	return nil
 }
 
 // connectLocked starts a Connection. Caller holds mu.
@@ -154,27 +203,30 @@ func (m *Manager) connectLocked(t hosts.Target, verbose bool) error {
 	if m.isOpen(t.Alias) {
 		return ErrAlreadyConnected
 	}
+	if m.conns[t.Alias] != nil {
+		return ErrClientOpen // Failed, client still running
+	}
 	if verbose {
 		text := "verbose Connection (ssh -v)"
-		if t.JumpHost == "" {
+		if !t.Tunneled() {
 			text = "verbose Connection (direct: no ssh)"
 		}
 		m.logLocked(t.Alias, logs.Rdpgo, text)
 	}
 	first := Connected
-	if t.JumpHost != "" {
+	if t.Tunneled() {
 		first = Tunneling
 	} else {
 		m.logLocked(t.Alias, logs.Rdpgo, fmt.Sprintf("connecting to %s:%d", t.Address, t.Port))
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
-	h := &handle{cancel: cancel, done: make(chan struct{})}
-	m.cancels[t.Alias] = h
+	c := &connection{t: t, verbose: verbose, cancel: cancel, done: make(chan struct{}), since: time.Now()}
+	m.conns[t.Alias] = c
 	m.setLocked(t.Alias, first, nil)
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		m.run(ctx, t, verbose, h)
+		m.run(ctx, c)
 	}()
 	return nil
 }
@@ -184,12 +236,12 @@ func (m *Manager) connectLocked(t hosts.Target, verbose bool) error {
 func (m *Manager) Disconnect(alias string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	h := m.cancels[alias]
-	if h == nil || !m.isOpen(alias) {
+	c := m.conns[alias]
+	if c == nil || !m.isOpen(alias) {
 		return
 	}
 	m.logLocked(alias, logs.Rdpgo, "disconnecting")
-	h.cancel()
+	c.cancel()
 }
 
 // isOpen: Tunneling or Connected. Caller holds mu.
@@ -198,23 +250,12 @@ func (m *Manager) isOpen(alias string) bool {
 	return s == Tunneling || s == Connected
 }
 
-// Active counts open (Tunneling or Connected) Connections.
+// Active counts running Connections, incl. a client left open
+// after its Tunnel died.
 func (m *Manager) Active() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	n := 0
-	for alias := range m.cancels {
-		if m.isOpen(alias) {
-			n++
-		}
-	}
-	return n
-}
-
-// handle lets run tell its own cancels entry from a newer one.
-type handle struct {
-	cancel context.CancelFunc
-	done   chan struct{} // closed when run has set its end state
+	return len(m.conns)
 }
 
 // CloseAll stops every Connection and waits for its processes to
@@ -224,52 +265,52 @@ func (m *Manager) CloseAll() {
 	m.wg.Wait()
 }
 
-// run drives one Connection to its end state. A cancel
-// (Disconnect, CloseAll) ends it as Idle, not Failed.
-func (m *Manager) run(ctx context.Context, t hosts.Target, verbose bool, h *handle) {
-	err := m.open(ctx, t, verbose)
+// run drives c to its end state. A cancel (Disconnect, CloseAll)
+// ends it as Idle, not Failed.
+func (m *Manager) run(ctx context.Context, c *connection) {
+	alias := c.t.Alias
+	err := m.open(ctx, c)
 	canceled := ctx.Err() != nil
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	defer close(h.done)
-	h.cancel()
-	if m.cancels[t.Alias] == h { // a reconnect after Failed may own it
-		delete(m.cancels, t.Alias)
-	}
+	defer close(c.done)
+	c.cancel()
+	delete(m.conns, alias)
 	switch {
-	case err == errReported:
+	case errors.Is(err, errReported):
 		return
 	case err != nil && !canceled:
-		m.setLocked(t.Alias, Failed, err)
+		m.setLocked(alias, Failed, err)
 		return
 	case canceled:
-		m.logLocked(t.Alias, logs.Rdpgo, "disconnected")
+		m.logLocked(alias, logs.Rdpgo, "disconnected")
 	case err == nil:
-		m.logLocked(t.Alias, logs.Rdpgo, "client exited with exit code 0")
+		m.logLocked(alias, logs.Rdpgo, "client exited with exit code 0")
 	}
-	m.setLocked(t.Alias, Idle, nil)
+	m.setLocked(alias, Idle, nil)
 }
 
 // errReported: open already set the end state.
 var errReported = errors.New("reported")
 
-// open runs the client, through a Tunnel if t has a Jump host.
-// The Tunnel is stopped and waited for before it returns.
-func (m *Manager) open(ctx context.Context, t hosts.Target, verbose bool) error {
+// open runs the client, through a Tunnel if c's Target has a Jump
+// host. The Tunnel is stopped and waited for before it returns.
+func (m *Manager) open(ctx context.Context, c *connection) error {
+	t := c.t
 	addr, port := t.Address, t.Port
 	var tun *tunnel
 	var sshExit func() error
-	if t.JumpHost != "" {
+	if t.Tunneled() {
 		since := time.Now()
 		sshOut := m.output(t.Alias, logs.SSH)
 		defer sshOut.Close() // after tun.close: ssh has exited
 		var err error
-		tun, err = openTunnel(ctx, t, verbose, sshOut)
+		tun, err = openTunnel(ctx, t, c.verbose, sshOut)
 		if err != nil {
 			return err
 		}
 		defer tun.close()
-		sshExit = func() error { return m.sshExit(t.Alias, tun, sshOut, since) }
+		sshExit = func() error { return m.sshExitErr(t.Alias, tun, sshOut, since) }
 		rctx, cancel := context.WithTimeout(ctx, m.ReadyTimeout)
 		err = tun.ready(rctx)
 		cancel()
@@ -283,8 +324,11 @@ func (m *Manager) open(ctx context.Context, t hosts.Target, verbose bool) error 
 			return err
 		}
 		addr, port = loopback, tun.port
-		m.log(t.Alias, logs.Rdpgo, fmt.Sprintf("Tunnel ready on local port %d; connecting to %s:%d", port, addr, port))
-		m.set(t.Alias, Connected, nil)
+		m.mu.Lock()
+		c.port = port
+		m.logLocked(t.Alias, logs.Rdpgo, fmt.Sprintf("Tunnel ready on local port %d; connecting to %s:%d", port, addr, port))
+		m.setLocked(t.Alias, Connected, nil)
+		m.mu.Unlock()
 	}
 	out := m.output(t.Alias, logs.Client)
 	defer out.Close()
@@ -313,15 +357,13 @@ func (m *Manager) watch(ctx context.Context, alias string, tun *tunnel, run, ssh
 	}
 }
 
-// sshExit describes ssh's exit with the stderr it logged since since.
-// Call after ssh exits.
-func (m *Manager) sshExit(alias string, tun *tunnel, sshOut io.Closer, since time.Time) error {
+// sshExitErr describes ssh's exit with the stderr it logged since
+// since. Call after ssh exits.
+func (m *Manager) sshExitErr(alias string, tun *tunnel, sshOut io.Closer, since time.Time) error {
 	sshOut.Close() // flush a partial last line
 	var out []string
-	for _, l := range m.logs.Lines(alias) {
-		if l.Source == logs.SSH && !l.Time.Before(since) {
-			out = append(out, l.Text)
-		}
+	for _, l := range m.logs.Since(alias, logs.SSH, since) {
+		out = append(out, l.Text)
 	}
 	if len(out) > sshErrLines {
 		out = out[len(out)-sshErrLines:]
@@ -332,9 +374,7 @@ func (m *Manager) sshExit(alias string, tun *tunnel, sshOut io.Closer, since tim
 // sshErrLines caps the ssh output in an error.
 const sshErrLines = 5
 
-// output returns a writer that logs each line under src. Close it
-// after the process exits to flush a partial last line. The hook
-// for process output: client stdout+stderr, ssh stderr.
+// output returns a line-logging writer for process output; Close after exit.
 func (m *Manager) output(alias string, src logs.Source) io.WriteCloser {
 	return logs.NewLineWriter(func(s string) { m.log(alias, src, s) })
 }
@@ -366,5 +406,10 @@ func (m *Manager) setLocked(alias string, s State, err error) {
 	}
 	m.logLocked(alias, logs.Rdpgo, text)
 	m.states[alias] = s
+	if err != nil {
+		m.errs[alias] = err
+	} else {
+		delete(m.errs, alias)
+	}
 	m.events.push(StateEvent{Alias: alias, State: s, Err: err})
 }

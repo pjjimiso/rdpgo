@@ -21,7 +21,7 @@ const (
 	pollEvery = 50 * time.Millisecond
 )
 
-// tunnel is a running ssh port forward to a Target (ADR 0001).
+// tunnel is a running ssh Tunnel to a Target (ADR 0001).
 type tunnel struct {
 	port   int
 	cancel context.CancelFunc
@@ -29,7 +29,7 @@ type tunnel struct {
 	err    error         // ssh exit error, set before done closes
 }
 
-// openTunnel starts ssh forwarding a free loopback port to t.
+// openTunnel starts an ssh Tunnel from a free loopback port to t.
 // ssh stderr goes to stderr. verbose: ssh -v.
 func openTunnel(ctx context.Context, t hosts.Target, verbose bool, stderr io.Writer) (*tunnel, error) {
 	port, err := freePort()

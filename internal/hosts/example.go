@@ -22,10 +22,10 @@ Host web
     Port 3390
     User DOMAIN\me
 
-# Tunneled through the ssh alias "bastion".
+# Tunneled through the ssh alias "jump".
 Host db
     HostName db.internal.example.com
-    ProxyJump bastion
+    ProxyJump jump
 
 # Always direct, even if ~/.ssh/config sets a ProxyJump.
 Host lab
