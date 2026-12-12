@@ -4,6 +4,7 @@ package client
 import (
 	"context"
 	"errors"
+	"io"
 
 	"github.com/pjjimiso/rdpgo/internal/hosts"
 )
@@ -16,6 +17,6 @@ type Client interface {
 	// Available returns ErrUnavailable if the client can't run here.
 	Available() error
 	// Run opens t at addr:port and blocks until the client exits.
-	// Non-zero exit is an error.
-	Run(ctx context.Context, t hosts.Target, addr string, port int) error
+	// Its stdout and stderr go to out. Non-zero exit is an error.
+	Run(ctx context.Context, t hosts.Target, addr string, port int, out io.Writer) error
 }

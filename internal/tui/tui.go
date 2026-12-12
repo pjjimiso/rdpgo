@@ -11,6 +11,7 @@ import (
 
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/list"
+	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
@@ -43,8 +44,12 @@ func (i item) FilterValue() string { return i.t.Alias }
 
 var (
 	hintStyle    = lipgloss.NewStyle().Padding(1, 2).Faint(true)
-	detailsStyle = lipgloss.NewStyle().Padding(1, 2).Border(lipgloss.NormalBorder(), false, false, false, true)
+	rightStyle   = lipgloss.NewStyle().Border(lipgloss.NormalBorder(), false, false, false, true)
+	detailsStyle = lipgloss.NewStyle().Padding(1, 2)
 	labelStyle   = lipgloss.NewStyle().Faint(true)
+	logTitle     = lipgloss.NewStyle().Padding(0, 2).Faint(true)
+	logTitleOn   = lipgloss.NewStyle().Padding(0, 2).Bold(true)
+	logStyle     = lipgloss.NewStyle().PaddingLeft(2)
 )
 
 // details renders how t will connect.
@@ -78,6 +83,16 @@ var (
 	connectKey = key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "connect"))
 	editKey    = key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit hosts"))
 	reloadKey  = key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reload"))
+	tabKey     = key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "switch pane"))
+	quitKey    = key.NewBinding(key.WithKeys("q", "ctrl+c"))
+)
+
+// focus is the pane that gets keys.
+type focus int
+
+const (
+	focusList focus = iota
+	focusLog
 )
 
 // editedMsg: the editor exited.
@@ -89,6 +104,9 @@ type eventMsg struct{ ev conn.Event }
 // Model is the root TUI model.
 type Model struct {
 	list          list.Model
+	log           viewport.Model
+	logAlias      string // Target whose log is shown
+	focus         focus
 	conn          *conn.Manager
 	path          string // hosts file
 	hint          string // shown when the hosts file is missing
@@ -103,9 +121,15 @@ func New(path string, targets []hosts.Target, missing bool, mgr *conn.Manager) M
 	l.SetStatusBarItemName("target", "targets")
 	// Default Quit is q+esc; esc must only leave the filter.
 	l.KeyMap.Quit = key.NewBinding(key.WithKeys("q"), key.WithHelp("q", "quit"))
-	l.AdditionalShortHelpKeys = func() []key.Binding { return []key.Binding{connectKey, editKey, reloadKey} }
+	l.AdditionalShortHelpKeys = func() []key.Binding { return []key.Binding{connectKey, editKey, reloadKey, tabKey} }
 
-	m := Model{list: l, conn: mgr, path: path}
+	v := viewport.New()
+	v.SoftWrap = true
+	// Free d/u for list keys (d = disconnect).
+	v.KeyMap.HalfPageDown = key.NewBinding(key.WithKeys("ctrl+d"))
+	v.KeyMap.HalfPageUp = key.NewBinding(key.WithKeys("ctrl+u"))
+
+	m := Model{list: l, log: v, conn: mgr, path: path}
 	m.setTargets(targets, missing)
 	return m
 }
@@ -121,6 +145,7 @@ func (m *Model) setTargets(targets []hosts.Target, missing bool) {
 		items[i] = item{t: t, state: m.conn.State(t.Alias)}
 	}
 	m.list.SetItems(items)
+	m.syncLog()
 }
 
 // reload re-reads the hosts file.
@@ -160,9 +185,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.list.SetSize(msg.Width/2, msg.Height)
+		m.log.SetWidth(msg.Width - msg.Width/2 - 1 - logStyle.GetHorizontalFrameSize()) // 1 = border
+		detailsH := lipgloss.Height(detailsStyle.Render(details(hosts.Target{})))
+		m.log.SetHeight(max(msg.Height-detailsH-1, 1)) // 1 = title
+		m.syncLog()
 	case eventMsg:
-		if ev, ok := msg.ev.(conn.StateEvent); ok {
+		switch ev := msg.ev.(type) {
+		case conn.StateEvent:
 			m.applyState(ev)
+		case conn.LogEvent:
+			if ev.Alias == m.logAlias {
+				m.syncLog()
+			}
 		}
 		return m, m.waitEvent()
 	case editedMsg:
@@ -173,18 +207,48 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		if m.list.FilterState() != list.Filtering {
 			switch {
+			case key.Matches(msg, tabKey):
+				m.focus = 1 - m.focus
+				return m, nil
+			case m.focus == focusLog && key.Matches(msg, quitKey):
+				return m, tea.Quit
 			case key.Matches(msg, connectKey):
 				return m, m.connect()
 			case key.Matches(msg, editKey):
 				return m, m.edit()
 			case key.Matches(msg, reloadKey):
 				return m, m.reload()
+			case m.focus == focusLog:
+				var cmd tea.Cmd
+				m.log, cmd = m.log.Update(msg)
+				return m, cmd
 			}
 		}
 	}
 	var cmd tea.Cmd
 	m.list, cmd = m.list.Update(msg)
+	m.syncLog() // highlight may have moved
 	return m, cmd
+}
+
+// syncLog shows the highlighted Target's log. It follows new lines
+// unless the user scrolled up.
+func (m *Model) syncLog() {
+	alias := ""
+	if it, ok := m.list.SelectedItem().(item); ok {
+		alias = it.t.Alias
+	}
+	follow := alias != m.logAlias || m.log.AtBottom()
+	m.logAlias = alias
+	lines := m.conn.Log(alias)
+	s := make([]string, len(lines))
+	for i, l := range lines {
+		s[i] = l.String()
+	}
+	m.log.SetContentLines(s)
+	if follow {
+		m.log.GotoBottom()
+	}
 }
 
 // connect opens a Connection to the highlighted Target.
@@ -220,8 +284,14 @@ func (m Model) View() tea.View {
 		title := m.list.Styles.TitleBar.Render(m.list.Styles.Title.Render(m.list.Title))
 		s = lipgloss.JoinVertical(lipgloss.Left, title, hintStyle.Width(m.width).Render(m.hint))
 	} else if it, ok := m.list.SelectedItem().(item); ok {
-		pane := detailsStyle.Width(m.width - m.list.Width()).Height(m.height).Render(details(it.t))
-		s = lipgloss.JoinHorizontal(lipgloss.Top, s, pane)
+		title := logTitle.Render("Log")
+		if m.focus == focusLog {
+			title = logTitleOn.Render("Log")
+		}
+		right := lipgloss.JoinVertical(lipgloss.Left,
+			detailsStyle.Render(details(it.t)), title, logStyle.Render(m.log.View()))
+		s = lipgloss.JoinHorizontal(lipgloss.Top, s,
+			rightStyle.Width(m.width-m.list.Width()).Height(m.height).Render(right))
 	}
 	v := tea.NewView(s)
 	v.AltScreen = true
