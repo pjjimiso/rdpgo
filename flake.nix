@@ -23,7 +23,8 @@
 
             devShells = forAll (pkgs: {
                 default = pkgs.mkShell {
-                    packages = [ pkgs.go_1_26 pkgs.gopls ];
+                    # socat: fake ssh listener in conn tests.
+                    packages = [ pkgs.go_1_26 pkgs.gopls pkgs.socat ];
                 };
             });
         };

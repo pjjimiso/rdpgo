@@ -29,10 +29,7 @@ func (s State) String() string {
 	return [...]string{"Idle", "Tunneling", "Connected", "Failed"}[s]
 }
 
-var (
-	ErrAlreadyConnected  = errors.New("already connected")
-	ErrTunnelUnsupported = errors.New("Tunnels not supported yet") // until #5
-)
+var ErrAlreadyConnected = errors.New("already connected")
 
 // Event is something the Manager reports. Read from Manager.Events.
 type Event interface{ isEvent() }
@@ -59,6 +56,10 @@ type Manager struct {
 	client client.Client
 	events *queue
 
+	ctx    context.Context // canceled by CloseAll
+	cancel context.CancelFunc
+	wg     sync.WaitGroup // running Connections
+
 	mu     sync.Mutex // guards states; orders log lines with events
 	states map[string]State
 	logs   *logs.Store
@@ -72,11 +73,14 @@ func WithLogs(s *logs.Store) Option { return func(m *Manager) { m.logs = s } }
 
 // New returns a Manager that launches c.
 func New(c client.Client, opts ...Option) *Manager {
+	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
 		client: c,
 		events: newQueue(),
 		states: map[string]State{},
 		logs:   logs.New("", logs.DefaultMax),
+		ctx:    ctx,
+		cancel: cancel,
 	}
 	for _, o := range opts {
 		o(m)
@@ -100,9 +104,6 @@ func (m *Manager) State(alias string) State {
 // Connect opens a Connection to t. It returns at once; progress
 // arrives on Events. A returned error means nothing changed.
 func (m *Manager) Connect(t hosts.Target) error {
-	if t.JumpHost != "" {
-		return ErrTunnelUnsupported
-	}
 	if err := m.client.Available(); err != nil {
 		return err
 	}
@@ -111,25 +112,69 @@ func (m *Manager) Connect(t hosts.Target) error {
 	if s := m.states[t.Alias]; s == Tunneling || s == Connected {
 		return ErrAlreadyConnected
 	}
-	m.logLocked(t.Alias, logs.Rdpgo, fmt.Sprintf("connecting to %s:%d", t.Address, t.Port))
-	m.setLocked(t.Alias, Connected, nil)
+	first := Connected
+	if t.JumpHost != "" {
+		first = Tunneling
+	} else {
+		m.logLocked(t.Alias, logs.Rdpgo, fmt.Sprintf("connecting to %s:%d", t.Address, t.Port))
+	}
+	m.setLocked(t.Alias, first, nil)
+	m.wg.Add(1)
 	go func() {
-		out := m.output(t.Alias, logs.Client)
-		err := m.client.Run(context.Background(), t, t.Address, t.Port, out)
-		out.Close()
-		if err != nil {
-			m.set(t.Alias, Failed, err)
-			return
-		}
-		m.log(t.Alias, logs.Rdpgo, "client exited with exit code 0")
-		m.set(t.Alias, Idle, nil)
+		defer m.wg.Done()
+		m.run(m.ctx, t)
 	}()
 	return nil
 }
 
+// CloseAll stops every Connection (mstsc and any Tunnel) and waits
+// for it to exit. Minimal for #10; #8 owns quit/disconnect.
+func (m *Manager) CloseAll() {
+	m.cancel()
+	m.wg.Wait()
+}
+
+// run drives one Connection to its end state. A cancel from
+// CloseAll ends it as Idle, not Failed.
+func (m *Manager) run(ctx context.Context, t hosts.Target) {
+	err := m.open(ctx, t)
+	switch {
+	case err != nil && ctx.Err() == nil:
+		m.set(t.Alias, Failed, err)
+		return
+	case err == nil:
+		m.log(t.Alias, logs.Rdpgo, "client exited with exit code 0")
+	}
+	m.set(t.Alias, Idle, nil)
+}
+
+// open runs the client, through a Tunnel if t has a Jump host.
+// The Tunnel is stopped and waited for before it returns.
+func (m *Manager) open(ctx context.Context, t hosts.Target) error {
+	addr, port := t.Address, t.Port
+	if t.JumpHost != "" {
+		sshOut := m.output(t.Alias, logs.SSH)
+		defer sshOut.Close() // after tun.close: ssh has exited
+		tun, err := openTunnel(ctx, t, sshOut)
+		if err != nil {
+			return err
+		}
+		defer tun.close()
+		if err := tun.ready(ctx); err != nil {
+			return err
+		}
+		addr, port = loopback, tun.port
+		m.log(t.Alias, logs.Rdpgo, fmt.Sprintf("Tunnel ready on local port %d; connecting to %s:%d", port, addr, port))
+		m.set(t.Alias, Connected, nil)
+	}
+	out := m.output(t.Alias, logs.Client)
+	defer out.Close()
+	return m.client.Run(ctx, t, addr, port, out)
+}
+
 // output returns a writer that logs each line under src. Close it
-// after the process exits to flush a partial last line. Hook for
-// process output: client stdout+stderr, ssh stderr (#4).
+// after the process exits to flush a partial last line. The hook
+// for process output: client stdout+stderr, ssh stderr.
 func (m *Manager) output(alias string, src logs.Source) io.WriteCloser {
 	return logs.NewLineWriter(func(s string) { m.log(alias, src, s) })
 }

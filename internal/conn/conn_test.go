@@ -6,7 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -146,16 +148,163 @@ func TestConnectWhileConnectedRejected(t *testing.T) {
 	}
 }
 
-func TestJumpHostNotSupportedYet(t *testing.T) {
-	fakeMstsc(t, "exit 0")
-	m := conn.New(client.Mstsc{})
-	tg := web
-	tg.JumpHost = "uts1"
-	if err := m.Connect(tg); !errors.Is(err, conn.ErrTunnelUnsupported) {
-		t.Fatalf("got %v, want ErrTunnelUnsupported", err)
+var prod = hosts.Target{Alias: "prod", Address: "prod.example.com", Port: 3390, User: `AMR\me`, JumpHost: "uts1", JumpSource: hosts.JumpHostsFile}
+
+// fakeSSH puts an ssh script first on PATH that saves its args and
+// pid to dir, then becomes a listener on the -L local port.
+func fakeSSH(t *testing.T) (dir string) {
+	t.Helper()
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not found")
 	}
-	if s := m.State("web"); s != conn.Idle {
-		t.Errorf("state %v, want Idle", s)
+	socat, err := exec.LookPath("socat")
+	if err != nil {
+		t.Skip("socat not found (use nix develop)")
+	}
+	dir = t.TempDir()
+	script := "#!" + bash + `
+printf '%s\n' "$@" > "` + dir + `/args"
+echo $$ > "` + dir + `/pid"
+while [ $# -gt 0 ]; do [ "$1" = -L ] && L=$2; shift; done
+IFS=: read -r _ port _ <<< "$L"
+exec ` + socat + ` TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork OPEN:/dev/null
+`
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return dir
+}
+
+func TestTunnelTunnelingConnectedIdle(t *testing.T) {
+	fakeMstsc(t, "sleep 0.2")
+	dir := fakeSSH(t)
+	m := conn.New(client.Mstsc{})
+	if err := m.Connect(prod); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []conn.State{conn.Tunneling, conn.Connected, conn.Idle} {
+		if ev := next(t, m); ev.Alias != "prod" || ev.State != want || ev.Err != nil {
+			t.Fatalf("got %+v, want prod %v", ev, want)
+		}
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Errorf("ssh pid %d still exists (kill -0: %v)", pid, err)
+	}
+}
+
+// connectTunnel connects tg via fake ssh and waits for Idle.
+// Returns the ssh args and the local port from -L.
+func connectTunnel(t *testing.T, tg hosts.Target) (args []string, port string) {
+	t.Helper()
+	dir := fakeSSH(t)
+	m := conn.New(client.Mstsc{})
+	if err := m.Connect(tg); err != nil {
+		t.Fatal(err)
+	}
+	for ev := next(t, m); ev.State != conn.Idle; ev = next(t, m) {
+		if ev.State == conn.Failed {
+			t.Fatalf("got %+v", ev)
+		}
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "args"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	args = strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+	for i, a := range args {
+		if a == "-L" && i+1 < len(args) {
+			port = strings.Split(args[i+1], ":")[1]
+		}
+	}
+	return args, port
+}
+
+func TestTunnelSSHArgs(t *testing.T) {
+	fakeMstsc(t, "exit 0")
+	args, port := connectTunnel(t, prod)
+	if _, err := strconv.Atoi(port); err != nil || port == "0" {
+		t.Fatalf("bad local port %q in %q", port, args)
+	}
+	want := []string{"-N",
+		"-o", "BatchMode=yes",
+		"-o", "ExitOnForwardFailure=yes",
+		"-o", "LogLevel=ERROR",
+		"-L", "127.0.0.1:" + port + ":prod.example.com:3390",
+		"uts1"}
+	if strings.Join(args, " ") != strings.Join(want, " ") {
+		t.Errorf("args\n got %q\nwant %q", args, want)
+	}
+}
+
+func TestTunnelChainedJumpFromSSHConfig(t *testing.T) {
+	fakeMstsc(t, "exit 0")
+	tg := prod
+	tg.JumpHost, tg.JumpSource = "uts0,uts1", hosts.JumpSSHConfig
+	args, _ := connectTunnel(t, tg)
+	if got := strings.Join(args[len(args)-3:], " "); got != "-J uts0 uts1" {
+		t.Errorf("args end %q, want %q", got, "-J uts0 uts1")
+	}
+}
+
+func TestTunnelRDPFilePointsAtLoopback(t *testing.T) {
+	out := t.TempDir()
+	fakeMstsc(t, `p="$1"; command -v wslpath >/dev/null && p=$(wslpath -u "$1")
+cp "$p" "`+out+`/got.rdp"`)
+	_, port := connectTunnel(t, prod)
+	data, err := os.ReadFile(filepath.Join(out, "got.rdp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "full address:s:127.0.0.1:" + port + "\r\n"
+	if !strings.Contains(string(data), want) {
+		t.Errorf("missing %q in:\n%s", want, data)
+	}
+}
+
+func TestReloadLeavesConnectionAlone(t *testing.T) {
+	out := t.TempDir()
+	fakeMstsc(t, `echo $$ > "`+out+`/pid"; exec sleep 30`)
+	m := conn.New(client.Mstsc{})
+	if err := m.Connect(web); err != nil {
+		t.Fatal(err)
+	}
+	next(t, m) // Connected
+
+	// Reload: web is renamed away.
+	reloaded, err := hosts.Parse(strings.NewReader("Host web2\n  HostName web.example.com\n  ProxyJump none\n"))
+	if err != nil || len(reloaded) != 1 {
+		t.Fatalf("parse: %v %+v", err, reloaded)
+	}
+	select {
+	case ev := <-m.Events():
+		t.Fatalf("unexpected event %+v", ev)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if s := m.State("web"); s != conn.Connected {
+		t.Fatalf("state %v, want Connected", s)
+	}
+
+	pid, err := os.ReadFile(filepath.Join(out, "pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.CloseAll()
+	if ev := next(t, m); ev.Alias != "web" || ev.State != conn.Idle || ev.Err != nil {
+		t.Fatalf("got %+v, want web Idle", ev)
+	}
+	if err := exec.Command("kill", "-0", strings.TrimSpace(string(pid))).Run(); err == nil {
+		t.Errorf("client pid %s still running", pid)
 	}
 }
 

@@ -2,6 +2,7 @@ package conn_test
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -63,6 +64,53 @@ func TestClientOutputLogged(t *testing.T) {
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
 		t.Errorf("client lines %q, want %q", got, want)
+	}
+}
+
+func TestSSHStderrLogged(t *testing.T) {
+	stateDir(t)
+	fakeMstsc(t, "exit 0")
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not found")
+	}
+	bin := t.TempDir()
+	script := "#!" + bash + "\necho 'Permission denied (publickey).' >&2; exit 255\n"
+	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	m := newManager(t, 100)
+	if err := m.Connect(prod); err != nil {
+		t.Fatal(err)
+	}
+	next(t, m) // Tunneling
+	if ev := next(t, m); ev.State != conn.Failed {
+		t.Fatalf("got %+v, want Failed", ev)
+	}
+	if got := texts(m, "prod", logs.SSH); !slices.Equal(got, []string{"Permission denied (publickey)."}) {
+		t.Errorf("ssh lines %q", got)
+	}
+}
+
+func TestTunnelLocalPortLogged(t *testing.T) {
+	stateDir(t)
+	fakeMstsc(t, "exit 0")
+	fakeSSH(t)
+	m := newManager(t, 100)
+	if err := m.Connect(prod); err != nil {
+		t.Fatal(err)
+	}
+	for ev := next(t, m); ev.State != conn.Idle; ev = next(t, m) {
+		if ev.State == conn.Failed {
+			t.Fatalf("got %+v", ev)
+		}
+	}
+	got := strings.Join(texts(m, "prod", logs.Rdpgo), "\n")
+	want := regexp.MustCompile(`(?s)state Tunneling.*local port \d+.*state Connected.*exit code 0.*state Idle`)
+	if !want.MatchString(got) {
+		t.Errorf("rdpgo lines:\n%s\nwant match %s", got, want)
 	}
 }
 
