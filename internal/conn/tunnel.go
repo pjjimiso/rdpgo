@@ -37,6 +37,8 @@ func openTunnel(ctx context.Context, t hosts.Target) (*tunnel, error) {
 	cmd := exec.CommandContext(ctx, "ssh", sshArgs(t, port)...)
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = stopGrace
+	// Backstop if rdpgo dies without CloseAll (e.g. SIGKILL).
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 	if err := cmd.Start(); err != nil {
 		cancel()
 		return nil, err

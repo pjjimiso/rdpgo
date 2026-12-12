@@ -44,14 +44,16 @@ type Manager struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup // running Connections
 
-	mu     sync.Mutex
-	states map[string]State
+	mu      sync.Mutex
+	states  map[string]State
+	cancels map[string]context.CancelFunc // per open Connection
 }
 
 // New returns a Manager that launches c.
 func New(c client.Client) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Manager{client: c, events: newQueue(), states: map[string]State{}, ctx: ctx, cancel: cancel}
+	return &Manager{client: c, events: newQueue(), ctx: ctx, cancel: cancel,
+		states: map[string]State{}, cancels: map[string]context.CancelFunc{}}
 }
 
 // Events streams StateEvents in order. Never closed.
@@ -79,30 +81,55 @@ func (m *Manager) Connect(t hosts.Target) error {
 	if t.JumpHost != "" {
 		first = Tunneling
 	}
+	ctx, cancel := context.WithCancel(m.ctx)
+	m.cancels[t.Alias] = cancel
 	m.setLocked(t.Alias, first, nil)
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		m.run(m.ctx, t)
+		m.run(ctx, t)
 	}()
 	return nil
 }
 
-// CloseAll stops every Connection (mstsc and any Tunnel) and waits
-// for it to exit. Minimal for #10; #8 owns quit/disconnect.
+// Disconnect stops the Target's Connection (client and Tunnel).
+// It returns at once; Idle arrives on Events. No-op if not open.
+func (m *Manager) Disconnect(alias string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cancel := m.cancels[alias]; cancel != nil {
+		cancel()
+	}
+}
+
+// Active counts open (Tunneling or Connected) Connections.
+func (m *Manager) Active() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.cancels)
+}
+
+// CloseAll stops every Connection and waits for its processes to
+// exit. The Manager is unusable afterwards.
 func (m *Manager) CloseAll() {
 	m.cancel()
 	m.wg.Wait()
 }
 
-// run drives one Connection to its end state. A cancel from
-// CloseAll ends it as Idle, not Failed.
+// run drives one Connection to its end state. A cancel
+// (Disconnect, CloseAll) ends it as Idle, not Failed.
 func (m *Manager) run(ctx context.Context, t hosts.Target) {
-	if err := m.open(ctx, t); err != nil && ctx.Err() == nil {
-		m.set(t.Alias, Failed, err)
+	err := m.open(ctx, t)
+	canceled := ctx.Err() != nil
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cancels[t.Alias]()
+	delete(m.cancels, t.Alias)
+	if err != nil && !canceled {
+		m.setLocked(t.Alias, Failed, err)
 		return
 	}
-	m.set(t.Alias, Idle, nil)
+	m.setLocked(t.Alias, Idle, nil)
 }
 
 // open runs the client, through a Tunnel if t has a Jump host.

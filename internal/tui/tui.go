@@ -45,6 +45,7 @@ var (
 	hintStyle    = lipgloss.NewStyle().Padding(1, 2).Faint(true)
 	detailsStyle = lipgloss.NewStyle().Padding(1, 2).Border(lipgloss.NormalBorder(), false, false, false, true)
 	labelStyle   = lipgloss.NewStyle().Faint(true)
+	promptStyle  = lipgloss.NewStyle().Bold(true).PaddingLeft(2)
 )
 
 // details renders how t will connect.
@@ -78,7 +79,14 @@ var (
 	connectKey = key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "connect"))
 	editKey    = key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit hosts"))
 	reloadKey  = key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reload"))
+	disconnKey = key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "disconnect"))
+	quitKey    = key.NewBinding(key.WithKeys("q"), key.WithHelp("q", "quit"))
+	yesKey     = key.NewBinding(key.WithKeys("y", "Y"))
+	noKey      = key.NewBinding(key.WithKeys("n", "N", "esc"))
 )
+
+// closedMsg: CloseAll finished.
+type closedMsg struct{}
 
 // editedMsg: the editor exited.
 type editedMsg struct{ err error }
@@ -86,12 +94,22 @@ type editedMsg struct{ err error }
 // eventMsg carries a Connection manager event into Update.
 type eventMsg struct{ ev conn.Event }
 
+// quitStep is where a q quit is.
+type quitStep int
+
+const (
+	notQuitting quitStep = iota
+	confirming           // asked to close open Connections
+	closing              // CloseAll running
+)
+
 // Model is the root TUI model.
 type Model struct {
 	list          list.Model
 	conn          *conn.Manager
 	path          string // hosts file
 	hint          string // shown when the hosts file is missing
+	quit          quitStep
 	width, height int
 }
 
@@ -102,8 +120,8 @@ func New(path string, targets []hosts.Target, missing bool, mgr *conn.Manager) M
 	l.Title = "rdpgo"
 	l.SetStatusBarItemName("target", "targets")
 	// Default Quit is q+esc; esc must only leave the filter.
-	l.KeyMap.Quit = key.NewBinding(key.WithKeys("q"), key.WithHelp("q", "quit"))
-	l.AdditionalShortHelpKeys = func() []key.Binding { return []key.Binding{connectKey, editKey, reloadKey} }
+	l.KeyMap.Quit = quitKey
+	l.AdditionalShortHelpKeys = func() []key.Binding { return []key.Binding{connectKey, disconnKey, editKey, reloadKey} }
 
 	m := Model{list: l, conn: mgr, path: path}
 	m.setTargets(targets, missing)
@@ -170,9 +188,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.list.NewStatusMessage("editor: " + msg.err.Error())
 		}
 		return m, m.reload()
+	case closedMsg:
+		return m, tea.Quit
 	case tea.KeyPressMsg:
+		if m.quit != notQuitting {
+			return m.updateQuit(msg)
+		}
 		if m.list.FilterState() != list.Filtering {
 			switch {
+			case key.Matches(msg, quitKey):
+				if m.conn.Active() == 0 {
+					return m, tea.Quit
+				}
+				m.quit = confirming
+				return m, nil
+			case key.Matches(msg, disconnKey):
+				if it, ok := m.list.SelectedItem().(item); ok {
+					m.conn.Disconnect(it.t.Alias)
+				}
+				return m, nil
 			case key.Matches(msg, connectKey):
 				return m, m.connect()
 			case key.Matches(msg, editKey):
@@ -185,6 +219,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	m.list, cmd = m.list.Update(msg)
 	return m, cmd
+}
+
+// updateQuit handles keys while quitting. Ctrl+C still quits
+// (main closes Connections after exit).
+func (m Model) updateQuit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch {
+	case key.Matches(msg, m.list.KeyMap.ForceQuit):
+		return m, tea.Quit
+	case m.quit != confirming:
+	case key.Matches(msg, yesKey):
+		m.quit = closing
+		mgr := m.conn
+		return m, func() tea.Msg { mgr.CloseAll(); return closedMsg{} }
+	case key.Matches(msg, noKey):
+		m.quit = notQuitting
+	}
+	return m, nil
 }
 
 // connect opens a Connection to the highlighted Target.
@@ -223,7 +274,20 @@ func (m Model) View() tea.View {
 		pane := detailsStyle.Width(m.width - m.list.Width()).Height(m.height).Render(details(it.t))
 		s = lipgloss.JoinHorizontal(lipgloss.Top, s, pane)
 	}
+	switch m.quit {
+	case confirming:
+		s = m.prompt(s, fmt.Sprintf("Close %d open Connection(s) and quit? (y/n)", m.conn.Active()))
+	case closing:
+		s = m.prompt(s, "Closing Connections…")
+	}
 	v := tea.NewView(s)
 	v.AltScreen = true
 	return v
+}
+
+// prompt replaces the last line of s with msg.
+func (m Model) prompt(s, msg string) string {
+	ls := strings.Split(s, "\n")
+	ls[len(ls)-1] = promptStyle.Render(msg)
+	return strings.Join(ls, "\n")
 }

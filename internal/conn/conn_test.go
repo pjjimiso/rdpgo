@@ -161,7 +161,9 @@ func fakeSSH(t *testing.T) (dir string) {
 	script := "#!" + bash + `
 printf '%s\n' "$@" > "` + dir + `/args"
 echo $$ > "` + dir + `/pid"
+echo $$ >> "` + dir + `/pids"
 while [ $# -gt 0 ]; do [ "$1" = -L ] && L=$2; shift; done
+echo "$L" >> "` + dir + `/forwards"
 IFS=: read -r _ port _ <<< "$L"
 exec ` + socat + ` TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork OPEN:/dev/null
 `
