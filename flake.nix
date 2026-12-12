@@ -14,7 +14,7 @@
                     src = self;
                     subPackages = [ "cmd/rdpgo" ];
                     # Update when go.mod/go.sum change: see README.
-                    vendorHash = "sha256-ZfAjxdubFu+vLddI3EOSHVrzbRd9uYzDbhJqrLA93yY=";
+                    vendorHash = "sha256-ckXxx4Y3wY7U25ri3Ml4rWOiZ21tBfb1NkrA+J2jJr4=";
                     ldflags = [ "-s" "-w" ];
                     meta.mainProgram = "rdpgo";
                 };
