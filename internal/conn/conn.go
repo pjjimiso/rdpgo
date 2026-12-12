@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -53,6 +54,9 @@ func (LogEvent) isEvent() {}
 
 // Manager owns all Connections, keyed by Target alias.
 type Manager struct {
+	// ReadyTimeout bounds the wait for a Tunnel. Set before Connect.
+	ReadyTimeout time.Duration
+
 	client client.Client
 	events *queue
 
@@ -75,12 +79,13 @@ func WithLogs(s *logs.Store) Option { return func(m *Manager) { m.logs = s } }
 func New(c client.Client, opts ...Option) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
-		client: c,
-		events: newQueue(),
-		states: map[string]State{},
-		logs:   logs.New("", logs.DefaultMax),
-		ctx:    ctx,
-		cancel: cancel,
+		ReadyTimeout: 15 * time.Second,
+		client:       c,
+		events:       newQueue(),
+		states:       map[string]State{},
+		logs:         logs.New("", logs.DefaultMax),
+		ctx:          ctx,
+		cancel:       cancel,
 	}
 	for _, o := range opts {
 		o(m)
@@ -139,6 +144,8 @@ func (m *Manager) CloseAll() {
 func (m *Manager) run(ctx context.Context, t hosts.Target) {
 	err := m.open(ctx, t)
 	switch {
+	case err == errReported:
+		return
 	case err != nil && ctx.Err() == nil:
 		m.set(t.Alias, Failed, err)
 		return
@@ -148,19 +155,36 @@ func (m *Manager) run(ctx context.Context, t hosts.Target) {
 	m.set(t.Alias, Idle, nil)
 }
 
+// errReported: open already set the end state.
+var errReported = errors.New("reported")
+
 // open runs the client, through a Tunnel if t has a Jump host.
 // The Tunnel is stopped and waited for before it returns.
 func (m *Manager) open(ctx context.Context, t hosts.Target) error {
 	addr, port := t.Address, t.Port
+	var tun *tunnel
+	var sshExit func() error
 	if t.JumpHost != "" {
+		since := time.Now()
 		sshOut := m.output(t.Alias, logs.SSH)
 		defer sshOut.Close() // after tun.close: ssh has exited
-		tun, err := openTunnel(ctx, t, sshOut)
+		var err error
+		tun, err = openTunnel(ctx, t, sshOut)
 		if err != nil {
 			return err
 		}
 		defer tun.close()
-		if err := tun.ready(ctx); err != nil {
+		sshExit = func() error { return m.sshExit(t.Alias, tun, sshOut, since) }
+		rctx, cancel := context.WithTimeout(ctx, m.ReadyTimeout)
+		err = tun.ready(rctx)
+		cancel()
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return fmt.Errorf("tunnel not ready after %v", m.ReadyTimeout)
+		}
+		if errors.Is(err, errSSHExited) {
+			return sshExit()
+		}
+		if err != nil {
 			return err
 		}
 		addr, port = loopback, tun.port
@@ -169,8 +193,49 @@ func (m *Manager) open(ctx context.Context, t hosts.Target) error {
 	}
 	out := m.output(t.Alias, logs.Client)
 	defer out.Close()
-	return m.client.Run(ctx, t, addr, port, out)
+	run := func() error { return m.client.Run(ctx, t, addr, port, out) }
+	if tun == nil {
+		return run()
+	}
+	return m.watch(ctx, t.Alias, tun, run, sshExit)
 }
+
+// watch runs the client through tun. If tun dies first, the Target
+// is Failed at once and the client is left running.
+func (m *Manager) watch(ctx context.Context, alias string, tun *tunnel, run, sshExit func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- run() }()
+	select {
+	case err := <-done:
+		return err
+	case <-tun.done:
+		if ctx.Err() != nil {
+			return <-done
+		}
+		m.set(alias, Failed, fmt.Errorf("tunnel died: %w", sshExit()))
+		<-done
+		return errReported
+	}
+}
+
+// sshExit describes ssh's exit with the stderr it logged since since.
+// Call after ssh exits.
+func (m *Manager) sshExit(alias string, tun *tunnel, sshOut io.Closer, since time.Time) error {
+	sshOut.Close() // flush a partial last line
+	var out []string
+	for _, l := range m.logs.Lines(alias) {
+		if l.Source == logs.SSH && !l.Time.Before(since) {
+			out = append(out, l.Text)
+		}
+	}
+	if len(out) > sshErrLines {
+		out = out[len(out)-sshErrLines:]
+	}
+	return tun.exitErr(strings.Join(out, " "))
+}
+
+// sshErrLines caps the ssh output in an error.
+const sshErrLines = 5
 
 // output returns a writer that logs each line under src. Close it
 // after the process exits to flush a partial last line. The hook
