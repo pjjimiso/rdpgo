@@ -56,7 +56,7 @@ var (
 // details renders how t will connect.
 func details(t hosts.Target) string {
 	jump := "direct"
-	if t.JumpHost != "" {
+	if t.Tunneled() {
 		jump = fmt.Sprintf("%s (%s)", t.JumpHost, t.JumpSource)
 	}
 	user := t.User
@@ -169,9 +169,8 @@ func (m *Model) setTargets(targets []hosts.Target, missing bool) {
 
 // reload re-reads the hosts file.
 func (m *Model) reload() tea.Cmd {
-	targets, err := hosts.Load(m.path)
-	missing := errors.Is(err, fs.ErrNotExist)
-	if err != nil && !missing {
+	targets, missing, err := hosts.Load(m.path)
+	if err != nil {
 		return m.list.NewStatusMessage("reload: " + err.Error())
 	}
 	m.setTargets(targets, missing)

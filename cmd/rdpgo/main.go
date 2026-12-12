@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"log"
 	"os/signal"
 	"syscall"
@@ -22,17 +21,15 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	targets, err := hosts.Load(path)
-	missing := errors.Is(err, fs.ErrNotExist)
-	if err != nil && !missing {
+	targets, missing, err := hosts.Load(path)
+	if err != nil {
 		log.Fatal(err)
 	}
 	logDir, err := logs.Dir()
 	if err != nil {
 		log.Fatal(err)
 	}
-	// tea handles SIGINT/SIGTERM; SIGHUP (terminal closed) must also
-	// reach CloseAll.
+	// SIGHUP (terminal closed) must reach CloseAll too.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGHUP)
 	defer stop()
 	mgr := conn.New(client.Mstsc{}, conn.WithLogs(logs.New(logDir, logs.DefaultMax)))
