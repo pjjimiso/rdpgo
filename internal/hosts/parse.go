@@ -22,6 +22,9 @@ type Target struct {
 	JumpSource JumpSource
 }
 
+// Tunneled reports whether t goes through a Jump host.
+func (t Target) Tunneled() bool { return t.JumpHost != "" }
+
 // block is one Host section: its patterns and settings in file order.
 type block struct {
 	patterns []string
@@ -35,17 +38,17 @@ func Parse(r io.Reader) ([]Target, error) {
 	blocks := []block{{patterns: []string{"*"}}} // keywords before any Host apply to all
 	sc := bufio.NewScanner(r)
 	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) < 2 || strings.HasPrefix(fields[0], "#") {
+		key, args := splitLine(sc.Text())
+		if key == "" || strings.HasPrefix(key, "#") || len(args) == 0 {
 			continue
 		}
-		key := strings.ToLower(fields[0])
+		key = strings.ToLower(key)
 		if key == "host" {
-			blocks = append(blocks, block{patterns: fields[1:]})
+			blocks = append(blocks, block{patterns: args})
 			continue
 		}
 		cur := &blocks[len(blocks)-1]
-		cur.settings = append(cur.settings, [2]string{key, fields[1]})
+		cur.settings = append(cur.settings, [2]string{key, args[0]})
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
@@ -61,6 +64,19 @@ func Parse(r io.Reader) ([]Target, error) {
 		}
 	}
 	return targets, nil
+}
+
+// splitLine splits a line into keyword and args. Like ssh, the
+// keyword may be followed by "=" ("Key=Value", "Key = Value").
+func splitLine(line string) (key string, args []string) {
+	line = strings.TrimLeft(line, " \t")
+	i := strings.IndexAny(line, " \t=")
+	if i < 0 {
+		return line, nil
+	}
+	key, rest := line[:i], strings.TrimLeft(line[i:], " \t")
+	rest = strings.TrimPrefix(rest, "=")
+	return key, strings.Fields(rest)
 }
 
 // resolve applies every matching block to alias; first value wins.

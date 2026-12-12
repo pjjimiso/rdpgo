@@ -85,6 +85,34 @@ func TestParse(t *testing.T) {
 			},
 		},
 		{
+			name:  "Key=Value form",
+			input: "Host=web\n  HostName=web.example.com\n  Port=3390\n",
+			want:  []Target{{Alias: "web", Address: "web.example.com", Port: 3390}},
+		},
+		{
+			name:  "Key = Value form",
+			input: "Host = web\n  HostName = web.example.com\n  User =me\n  Port= 3390\n",
+			want:  []Target{{Alias: "web", Address: "web.example.com", Port: 3390, User: "me"}},
+		},
+		{
+			name:  "Host = with several names",
+			input: "Host = a b\n",
+			want: []Target{
+				{Alias: "a", Address: "a", Port: 3389},
+				{Alias: "b", Address: "b", Port: 3389},
+			},
+		},
+		{
+			name:  "tab-separated Key = Value",
+			input: "Host web\n\tHostName\t=\tweb.example.com\n",
+			want:  []Target{{Alias: "web", Address: "web.example.com", Port: 3389}},
+		},
+		{
+			name:  "keyword with = but no value ignored",
+			input: "Host web\n  HostName =\n",
+			want:  []Target{{Alias: "web", Address: "web", Port: 3389}},
+		},
+		{
 			name:  "empty input",
 			input: "",
 			want:  nil,
@@ -100,5 +128,14 @@ func TestParse(t *testing.T) {
 				t.Errorf("got %+v, want %+v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestTunneled(t *testing.T) {
+	if (Target{}).Tunneled() {
+		t.Error("direct Target is Tunneled")
+	}
+	if !(Target{JumpHost: "jump"}).Tunneled() {
+		t.Error("Target with Jump host not Tunneled")
 	}
 }
