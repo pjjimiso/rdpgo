@@ -30,14 +30,14 @@ type tunnel struct {
 }
 
 // openTunnel starts ssh forwarding a free loopback port to t.
-// ssh stderr goes to stderr.
-func openTunnel(ctx context.Context, t hosts.Target, stderr io.Writer) (*tunnel, error) {
+// ssh stderr goes to stderr. verbose: ssh -v.
+func openTunnel(ctx context.Context, t hosts.Target, verbose bool, stderr io.Writer) (*tunnel, error) {
 	port, err := freePort()
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	cmd := exec.CommandContext(ctx, "ssh", sshArgs(t, port)...)
+	cmd := exec.CommandContext(ctx, "ssh", sshArgs(t, port, verbose)...)
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = stopGrace
 	cmd.Stderr = stderr
@@ -57,13 +57,17 @@ func openTunnel(ctx context.Context, t hosts.Target, stderr io.Writer) (*tunnel,
 
 // sshArgs builds the Tunnel command line. A chained Jump host
 // ("a,b") goes via -J; the last hop is the destination.
-func sshArgs(t hosts.Target, port int) []string {
+func sshArgs(t hosts.Target, port int, verbose bool) []string {
 	args := []string{"-N",
 		"-o", "BatchMode=yes",
 		"-o", "ExitOnForwardFailure=yes",
-		"-o", "LogLevel=ERROR",
-		"-L", fmt.Sprintf("%s:%d:%s:%d", loopback, port, t.Address, t.Port),
 	}
+	if verbose {
+		args = append(args, "-v")
+	} else {
+		args = append(args, "-o", "LogLevel=ERROR")
+	}
+	args = append(args, "-L", fmt.Sprintf("%s:%d:%s:%d", loopback, port, t.Address, t.Port))
 	jump := t.JumpHost
 	if i := strings.LastIndex(jump, ","); i >= 0 {
 		args = append(args, "-J", jump[:i])
