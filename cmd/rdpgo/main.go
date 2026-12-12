@@ -7,6 +7,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/pjjimiso/rdpgo/internal/client"
+	"github.com/pjjimiso/rdpgo/internal/conn"
 	"github.com/pjjimiso/rdpgo/internal/hosts"
 	"github.com/pjjimiso/rdpgo/internal/tui"
 )
@@ -23,7 +25,8 @@ func main() {
 	} else if err != nil {
 		log.Fatal(err)
 	}
-	if _, err := tea.NewProgram(tui.New(targets, missing)).Run(); err != nil {
+	mgr := conn.New(client.Mstsc{})
+	if _, err := tea.NewProgram(tui.New(targets, missing, mgr)).Run(); err != nil {
 		log.Fatal(err)
 	}
 }
