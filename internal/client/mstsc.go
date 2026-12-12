@@ -16,13 +16,15 @@ import (
 
 const mstscExe = "mstsc.exe"
 
+var errNoMstsc error = unavailableError("mstsc not available; Linux client not yet supported")
+
 // Mstsc runs the Windows Remote Desktop client from WSL.
 type Mstsc struct{}
 
 // Available reports whether mstsc.exe is on PATH.
 func (Mstsc) Available() error {
 	if _, err := exec.LookPath(mstscExe); err != nil {
-		return ErrUnavailable
+		return errNoMstsc
 	}
 	return nil
 }
@@ -47,9 +49,7 @@ func (Mstsc) Run(ctx context.Context, t hosts.Target, addr string, port int, out
 		return err
 	}
 
-	// ctx cancel kills mstsc.exe (WSL interop proxy). Unverified (#8):
-	// that this closes the Windows window. If not, use taskkill.exe
-	// /PID <windows pid> in cmd.Cancel.
+	// Unverified (#8): kill closes the window; else taskkill.exe in cmd.Cancel.
 	cmd := exec.CommandContext(ctx, mstscExe, path)
 	cmd.Stdout, cmd.Stderr = out, out
 	cmd.WaitDelay = 2 * time.Second // don't hang on pipes held by children
