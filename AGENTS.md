@@ -1,7 +1,4 @@
-- This is a learning project for me to get more experience with building performant Go applications. 
-- Provide references to documentation using the Context7 MCP wherever possible. 
-- Provide feedback on my code and suggest improvements, but do not write code for me.
-- It's okay to provide code snippets as examples or references.
+Keep comments very short, clear, and concise. Aim for clarity and simplicity, and sacrifice verbosity and grammar for the sake of concision. 
 
 ## Agent skills
 
